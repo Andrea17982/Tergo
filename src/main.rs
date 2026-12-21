@@ -66,14 +66,15 @@ OPZIONI
   -h, --help             mostra questo aiuto
   -V, --version          mostra la versione
 
-UI GPU OPZIONALE (GPUI, nessuna tecnologia web)
-  tergo-gui.exe [--tab=clean|windows|sessions|appdata|quarantine]
-                    finestra nativa GPU: pulizia categorie + sottovoci devcache,
-                    Pulizia disco Windows e Sensore memoria, sessioni AI concluse,
-                    residui AppData (con "in forse", shim orfani e "perche' protetto")
-                    e quarantena selettiva, con conferma per ogni azione.
+UI GPU OPZIONALE (rust-glass / wgpu, nessuna tecnologia web)
+  tergo-gui.exe [--tab=all|clean|windows|sessions|appdata|quarantine]
+                    finestra nativa GPU in stile Liquid Glass: scheda "Tutto in uno"
+                    che esegue in un colpo solo tutto cio' che hai selezionato
+                    (pulizia sicura e devcache, strumenti Windows, sessioni AI,
+                    quarantena AppData/"in forse"/shim, svuotamento quarantena),
+                    piu' le singole schede, con una sola conferma esplicita.
                     Compilazione: cargo build --profile gui --features gui --bin tergo-gui
-                    (tergo.exe resta senza dipendenze e non include GPUI)
+                    (tergo.exe resta senza dipendenze e non include la GUI)
 
 CATEGORIE
   1  temp       File temporanei utente e SquirrelTemp        [sicura]
