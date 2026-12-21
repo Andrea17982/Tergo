@@ -1,4 +1,7 @@
-use tergo::cleaner::{Cat, CATS, DEFAULT_AGE_HOURS, MAX_AGE_HOURS, MIN_AGE_HOURS};
+use tergo::cleaner::{
+    self, Cat, CleanOptions, DevTarget, CATS, DEFAULT_AGE_HOURS, MAX_AGE_HOURS, MIN_AGE_HOURS,
+};
+use tergo::orphans::OrphanScanOptions;
 use tergo::ui;
 use tergo::win;
 use std::env;
@@ -13,12 +16,18 @@ fn print_usage() {
 USO
   tergo                              menu interattivo (analisi finche' non confermi)
   tergo --scan                       analisi in sola lettura di tutte le categorie
+  tergo --explain                    mostra cosa viene protetto/escluso e perche'
+  tergo --windows                    stato Pulizia disco, Sensore memoria, Cestino, DISM, Docker
+  tergo --cleanmgr MODO              esegue cleanmgr ufficiale: gui | sageset[:N] | sagerun[:N] | autoclean
+  tergo --storage-sense              apre Impostazioni > Sensore memoria di Windows
   tergo --clean                      anteprima della pulizia delle categorie sicure
   tergo --clean --yes                esegue la pulizia delle categorie sicure
   tergo --clean --yes --all          include anche le categorie opzionali
   tergo --clean --yes --only LISTA   solo le categorie indicate (es. temp,updater,devcache)
   tergo --quarantine-orphans         anteprima dei residui AppData (nessuna modifica)
   tergo --quarantine-orphans --yes   sposta i residui AppData in quarantena (recuperabile)
+  tergo --quarantine-shims           anteprima degli shim .cmd/.bat orfani
+  tergo --quarantine-shims --yes     sposta gli shim orfani in quarantena (recuperabile)
   tergo --sessions                   anteprima delle sessioni AI concluse (sola lettura)
   tergo --sessions --yes             pulisci le sessioni AI concluse: Claude Code/Codex in
                                          quarantena (recuperabile), OpenCode/Lumen rimossi
@@ -29,45 +38,54 @@ USO
   tergo --age-hours N                soglia eta' in ore (min {MIN_AGE_HOURS}, default {DEFAULT_AGE_HOURS} = 7 giorni, max {MAX_AGE_HOURS})
 
 OPZIONI
-  --age-hours N    proteggi i file modificati o creati meno di N ore fa (minimo 24)
-  --only A,B,...   solo con --clean; categorie: temp, updater, dumps, browser, devcache, prefetch
-  --all            solo con --clean; tutte le categorie, incluse le opzionali
-  --yes            solo con --clean, --quarantine-orphans o --sessions; conferma l'esecuzione
-  --quarantine-orphans  solo residui AppData: senza --yes mostra l'anteprima (codice 2)
-  --sessions        solo sessioni AI concluse (Claude Code, Codex, OpenCode, Lumen, Antigravity,
-                    Copilot): senza --yes mostra l'anteprima (codice 2). Mai sessioni attive,
-                    aggiornate nelle ultime 24 ore o con progetto modificato non committato.
-  --full            pulizia completa guidata: chiede conferma per cache sviluppatore, Cestino,
-                    cleanmgr, DISM, Delivery Optimization, Docker e per ogni voce in forse
-  --elevate        richiede UAC e riapre il menu interattivo come amministratore
-                    (con --full: riapre la pulizia completa guidata come amministratore)
-  -h, --help       mostra questo aiuto
-  -V, --version    mostra la versione
+  --age-hours N          proteggi i file modificati o creati meno di N ore fa (minimo 24)
+  --only A,B,...         solo con --clean; categorie: temp, updater, dumps, browser, devcache, prefetch
+  --all                  solo con --clean; tutte le categorie, incluse le opzionali
+  --dev-extra A,B,...    abilita sottovoci extra di devcache (es. cargo,playwright,pnpm-cache,gradle)
+  --dev-all              abilita tutte le sottovoci di devcache (Playwright resta >= 30 giorni)
+  --include-readonly     solo con --clean e devcache; sblocca ed elimina i file readonly in devcache
+  --recent-questionable  mostra le voci "in forse" da 30 giorni invece di 90 (mai automatiche)
+  --explain              con --scan o da solo; elenca cartelle protette/escluse e motivo esatto
+  --yes                  con --clean, --quarantine-orphans, --quarantine-shims o --sessions
+  --quarantine-orphans   solo residui AppData: senza --yes mostra l'anteprima (codice 2)
+  --quarantine-shims     solo shim .cmd/.bat orfani: senza --yes mostra l'anteprima (codice 2)
+  --sessions             solo sessioni AI concluse (Claude Code, Codex, OpenCode, Lumen, Antigravity,
+                         Copilot): senza --yes mostra l'anteprima (codice 2).
+  --full                 pulizia completa guidata: chiede conferma per cache sviluppatore, Cestino,
+                         cleanmgr, DISM, Delivery Optimization, Docker e per ogni voce in forse
+  --elevate              richiede UAC e riapre il menu (o --full) come amministratore
+  -h, --help             mostra questo aiuto
+  -V, --version          mostra la versione
 
 UI GPU OPZIONALE (GPUI, nessuna tecnologia web)
-  tergo-gui.exe [--tab=clean|sessions|appdata|quarantine]
-                    finestra nativa GPU: pulizia categorie, sessioni AI concluse,
-                    residui AppData e quarantena, con conferma per ogni azione.
+  tergo-gui.exe [--tab=clean|windows|sessions|appdata|quarantine]
+                    finestra nativa GPU: pulizia categorie + sottovoci devcache,
+                    Pulizia disco Windows e Sensore memoria, sessioni AI concluse,
+                    residui AppData (con "in forse", shim orfani e "perche' protetto")
+                    e quarantena selettiva, con conferma per ogni azione.
                     Compilazione: cargo build --profile gui --features gui --bin tergo-gui
                     (tergo.exe resta senza dipendenze e non include GPUI)
 
 CATEGORIE
-  1  temp       File temporanei utente                       [sicura]
+  1  temp       File temporanei utente e SquirrelTemp        [sicura]
   2  updater    Installer residui in %LOCALAPPDATA%\*-updater [sicura]
-  3  dumps      Crash dump *.dmp e report WER utente         [sicura]
-  4  browser    Cache browser e Internet Windows             [sicura]
-  5  devcache   Cache uv, npm, pip, NuGet v3, electron...    [opzionale]
+  3  dumps      Crash dump *.dmp, CrashReportClient e WER    [sicura]
+  4  browser    Cache browser (+Opera/Arc/Zen/WebView2)      [sicura]
+  5  devcache   uv, npm, pip, NuGet v3, electron (+extra)    [opzionale]
   6  prefetch   Temp di Windows e *.pf di Prefetch            [opzionale, admin]
 
 MENU INTERATTIVO (altri tasti)
+  D  sottovoci devcache (cargo, playwright, pnpm-cache, gradle, ml-cache...) e toggle readonly
+  X  diagnostica: perche' file/cartelle risultano protetti o esclusi
   F  pulizia completa guidata: automatica, strumenti Microsoft, Docker e domande
      SI/no per ogni elemento in forse
-  L  residui app in AppData (prove incrociate, quarantena reversibile)
+  L  residui app in AppData (prove incrociate, shim orfani, quarantena reversibile)
   A  sessioni AI concluse: elenco per CLI, esclude attive/recenti/progetti modificati;
      file in quarantena reversibile, OpenCode via API ufficiale, Lumen dal DB a app chiusa
   K  quarantena: ripristina o elimina definitivamente
-  W  Pulizia disco di Windows: cleanmgr ufficiale, Cestino, shader cache,
-     dump di sistema/WER, DISM, Delivery Optimization, Docker
+  W  Pulizia disco di Windows: cleanmgr (/d, /sageset, /sagerun, /autoclean),
+     Sensore memoria (Impostazioni), Cestino, shader cache, dump sistema/WER,
+     DISM, Delivery Optimization, Docker
   E  riavvia come amministratore; aprendo tergo.exe come amministratore
      le funzioni admin sono gia' attive
 
@@ -122,11 +140,84 @@ fn parse_only(text: &str) -> Result<Vec<Cat>, String> {
     }
 }
 
+fn parse_dev_extra(text: &str) -> Result<Vec<DevTarget>, String> {
+    let mut targets = Vec::new();
+    for part in text.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let target = DevTarget::parse(part).ok_or_else(|| {
+            let valid: Vec<&str> = cleaner::DEV_TARGETS.iter().map(|t| t.key()).collect();
+            format!(
+                "sottovoce devcache sconosciuta '{part}' (valide: {})",
+                valid.join(", ")
+            )
+        })?;
+        if !targets.contains(&target) {
+            targets.push(target);
+        }
+    }
+    if targets.is_empty() {
+        Err("--dev-extra richiede almeno una sottovoce".to_string())
+    } else {
+        Ok(targets)
+    }
+}
+
+fn parse_cleanmgr_mode(text: &str) -> Result<ui::CleanmgrMode, String> {
+    let lower = text.trim().to_ascii_lowercase();
+    if lower == "gui" {
+        return Ok(ui::CleanmgrMode::Gui);
+    }
+    if lower == "autoclean" {
+        return Ok(ui::CleanmgrMode::AutoClean);
+    }
+    if lower == "sageset" {
+        return Ok(ui::CleanmgrMode::SageSet(1));
+    }
+    if lower == "sagerun" {
+        return Ok(ui::CleanmgrMode::SageRun(1));
+    }
+    if let Some(rest) = lower.strip_prefix("sageset:") {
+        let id: u32 = rest
+            .parse()
+            .map_err(|_| format!("profilo sageset non valido: '{rest}'"))?;
+        if id > tergo::diskcleanup::MAX_CLEANMGR_PROFILE {
+            return Err(format!(
+                "profilo sageset fuori intervallo (0-{}): {id}",
+                tergo::diskcleanup::MAX_CLEANMGR_PROFILE
+            ));
+        }
+        return Ok(ui::CleanmgrMode::SageSet(id));
+    }
+    if let Some(rest) = lower.strip_prefix("sagerun:") {
+        let id: u32 = rest
+            .parse()
+            .map_err(|_| format!("profilo sagerun non valido: '{rest}'"))?;
+        if id > tergo::diskcleanup::MAX_CLEANMGR_PROFILE {
+            return Err(format!(
+                "profilo sagerun fuori intervallo (0-{}): {id}",
+                tergo::diskcleanup::MAX_CLEANMGR_PROFILE
+            ));
+        }
+        return Ok(ui::CleanmgrMode::SageRun(id));
+    }
+    Err(format!(
+        "modo --cleanmgr non valido: '{text}' (usa gui, sageset[:N], sagerun[:N], autoclean)"
+    ))
+}
+
 fn run() -> i32 {
     let raw: Vec<String> = env::args().skip(1).collect();
     let mut scan = false;
+    let mut explain = false;
+    let mut windows_status = false;
+    let mut cleanmgr_mode: Option<ui::CleanmgrMode> = None;
+    let mut open_storage_sense = false;
     let mut clean = false;
     let mut quarantine_orphans = false;
+    let mut quarantine_shims = false;
     let mut sessions = false;
     let mut full = false;
     let mut all = false;
@@ -134,6 +225,10 @@ fn run() -> i32 {
     let mut elevate = false;
     let mut help = false;
     let mut version = false;
+    let mut dev_all = false;
+    let mut dev_extra: Option<Vec<DevTarget>> = None;
+    let mut include_readonly = false;
+    let mut recent_questionable = false;
     let mut only: Option<Vec<Cat>> = None;
     let mut age_hours = DEFAULT_AGE_HOURS;
 
@@ -158,6 +253,40 @@ fn run() -> i32 {
                 }
                 scan = true;
             }
+            "--explain" => {
+                if let Err(e) = reject_inline("--explain") {
+                    return usage_error(&e);
+                }
+                explain = true;
+            }
+            "--windows" => {
+                if let Err(e) = reject_inline("--windows") {
+                    return usage_error(&e);
+                }
+                windows_status = true;
+            }
+            "--storage-sense" => {
+                if let Err(e) = reject_inline("--storage-sense") {
+                    return usage_error(&e);
+                }
+                open_storage_sense = true;
+            }
+            "--cleanmgr" => {
+                let value = match inline {
+                    Some(v) => v,
+                    None => {
+                        i += 1;
+                        if i >= raw.len() {
+                            return usage_error("--cleanmgr richiede un modo (gui, sageset[:N], sagerun[:N], autoclean)");
+                        }
+                        raw[i].clone()
+                    }
+                };
+                match parse_cleanmgr_mode(&value) {
+                    Ok(mode) => cleanmgr_mode = Some(mode),
+                    Err(e) => return usage_error(&e),
+                }
+            }
             "--clean" => {
                 if let Err(e) = reject_inline("--clean") {
                     return usage_error(&e);
@@ -169,6 +298,12 @@ fn run() -> i32 {
                     return usage_error(&e);
                 }
                 quarantine_orphans = true;
+            }
+            "--quarantine-shims" => {
+                if let Err(e) = reject_inline("--quarantine-shims") {
+                    return usage_error(&e);
+                }
+                quarantine_shims = true;
             }
             "--sessions" => {
                 if let Err(e) = reject_inline("--sessions") {
@@ -187,6 +322,24 @@ fn run() -> i32 {
                     return usage_error(&e);
                 }
                 all = true;
+            }
+            "--dev-all" => {
+                if let Err(e) = reject_inline("--dev-all") {
+                    return usage_error(&e);
+                }
+                dev_all = true;
+            }
+            "--include-readonly" => {
+                if let Err(e) = reject_inline("--include-readonly") {
+                    return usage_error(&e);
+                }
+                include_readonly = true;
+            }
+            "--recent-questionable" => {
+                if let Err(e) = reject_inline("--recent-questionable") {
+                    return usage_error(&e);
+                }
+                recent_questionable = true;
             }
             "--yes" | "-y" => {
                 if let Err(e) = reject_inline("--yes") {
@@ -216,6 +369,22 @@ fn run() -> i32 {
                 };
                 match parse_only(&value) {
                     Ok(cats) => only = Some(cats),
+                    Err(e) => return usage_error(&e),
+                }
+            }
+            "--dev-extra" => {
+                let value = match inline {
+                    Some(v) => v,
+                    None => {
+                        i += 1;
+                        if i >= raw.len() {
+                            return usage_error("--dev-extra richiede un elenco di sottovoci");
+                        }
+                        raw[i].clone()
+                    }
+                };
+                match parse_dev_extra(&value) {
+                    Ok(list) => dev_extra = Some(list),
                     Err(e) => return usage_error(&e),
                 }
             }
@@ -252,9 +421,30 @@ fn run() -> i32 {
     if scan && clean {
         return usage_error("--scan e --clean non possono essere usati insieme");
     }
+    if dev_all && dev_extra.is_some() {
+        return usage_error("--dev-all e --dev-extra sono alternativi");
+    }
+    if include_readonly && !clean {
+        return usage_error("--include-readonly si usa solo con --clean");
+    }
+    if open_storage_sense
+        && (scan || clean || full || quarantine_orphans || quarantine_shims || sessions || explain || windows_status || cleanmgr_mode.is_some())
+    {
+        return usage_error("--storage-sense non si combina con altri comandi");
+    }
+    if cleanmgr_mode.is_some()
+        && (scan || clean || full || quarantine_orphans || quarantine_shims || sessions || explain || windows_status)
+    {
+        return usage_error("--cleanmgr non si combina con altri comandi");
+    }
+    if windows_status
+        && (scan || clean || full || quarantine_orphans || quarantine_shims || sessions || explain)
+    {
+        return usage_error("--windows non si combina con altri comandi");
+    }
     if quarantine_orphans {
-        if scan || clean || sessions {
-            return usage_error("--quarantine-orphans non si combina con --scan, --clean o --sessions");
+        if scan || clean || sessions || quarantine_shims || explain {
+            return usage_error("--quarantine-orphans non si combina con --scan, --clean, --sessions, --quarantine-shims o --explain");
         }
         if all || only.is_some() {
             return usage_error("--quarantine-orphans non si combina con --all o --only");
@@ -263,9 +453,20 @@ fn run() -> i32 {
             return usage_error("--quarantine-orphans non richiede elevazione e non si combina con --elevate");
         }
     }
+    if quarantine_shims {
+        if scan || clean || sessions || full || explain {
+            return usage_error("--quarantine-shims non si combina con --scan, --clean, --sessions, --full o --explain");
+        }
+        if all || only.is_some() {
+            return usage_error("--quarantine-shims non si combina con --all o --only");
+        }
+        if elevate {
+            return usage_error("--quarantine-shims non richiede elevazione e non si combina con --elevate");
+        }
+    }
     if sessions {
-        if scan || clean {
-            return usage_error("--sessions non si combina con --scan o --clean");
+        if scan || clean || explain {
+            return usage_error("--sessions non si combina con --scan, --clean o --explain");
         }
         if full {
             return usage_error("--sessions non si combina con --full (le sessioni sono la Fase 5)");
@@ -283,21 +484,63 @@ fn run() -> i32 {
     if only.is_some() && !clean {
         return usage_error("--only si usa solo con --clean");
     }
-    if yes && !clean && !quarantine_orphans && !sessions {
-        return usage_error("--yes si usa solo con --clean, --quarantine-orphans o --sessions");
+    if yes && !clean && !quarantine_orphans && !quarantine_shims && !sessions {
+        return usage_error(
+            "--yes si usa solo con --clean, --quarantine-orphans, --quarantine-shims o --sessions",
+        );
     }
     if all && only.is_some() {
         return usage_error("--all e --only sono alternativi");
     }
     if full {
-        if scan || clean || quarantine_orphans || sessions {
-            return usage_error("--full non si combina con --scan, --clean, --quarantine-orphans o --sessions");
+        if scan || clean || quarantine_orphans || quarantine_shims || sessions || explain {
+            return usage_error("--full non si combina con --scan, --clean, --quarantine-orphans, --quarantine-shims, --sessions o --explain");
         }
         if all || only.is_some() || yes {
             return usage_error(
                 "--full e' guidata: non si combina con --all, --only o --yes (rispondi SI/no ai prompt)",
             );
         }
+    }
+
+    let mut clean_opts = CleanOptions::default();
+    if dev_all {
+        clean_opts.dev_targets = cleaner::all_dev_selection();
+    } else if let Some(ref extras) = dev_extra {
+        for target in extras {
+            clean_opts.dev_targets[target.idx()] = true;
+        }
+    }
+    clean_opts.unlock_readonly_devcache = include_readonly;
+
+    let orphan_opts = OrphanScanOptions {
+        include_recent_questionable: recent_questionable,
+    };
+
+    if open_storage_sense {
+        return ui::run_cli_open_storage_sense();
+    }
+
+    if let Some(mode) = cleanmgr_mode {
+        if elevate && !win::is_user_admin() {
+            let param = match mode {
+                ui::CleanmgrMode::Gui => "--elevated --cleanmgr gui".to_string(),
+                ui::CleanmgrMode::AutoClean => "--elevated --cleanmgr autoclean".to_string(),
+                ui::CleanmgrMode::SageSet(id) => format!("--elevated --cleanmgr sageset:{id}"),
+                ui::CleanmgrMode::SageRun(id) => format!("--elevated --cleanmgr sagerun:{id}"),
+            };
+            return match win::relaunch_elevated_with(&param) {
+                Ok(()) => {
+                    println!("Tergo avviato come amministratore in una nuova finestra.");
+                    0
+                }
+                Err(code) => {
+                    eprintln!("Elevazione non riuscita o annullata (codice {code}).");
+                    1
+                }
+            };
+        }
+        return ui::run_cli_cleanmgr(mode);
     }
 
     if elevate && !win::is_user_admin() {
@@ -324,16 +567,35 @@ fn run() -> i32 {
 
     let profile = win::build_profile();
 
-    if full {
-        return ui::run_full_cleanup_cli(&profile, age_hours);
+    if windows_status {
+        return ui::run_cli_windows_status(&profile, age_hours);
     }
 
-    if scan {
-        return ui::run_cli_scan(&profile, age_hours);
+    if full {
+        return ui::run_full_cleanup_cli(&profile, age_hours, &clean_opts, &orphan_opts);
+    }
+
+    if scan || explain {
+        return ui::run_cli_scan_with_opts(
+            &profile,
+            age_hours,
+            &clean_opts,
+            &orphan_opts,
+            explain,
+        );
     }
 
     if quarantine_orphans {
-        return ui::run_cli_quarantine_orphans(&profile, age_hours, yes);
+        return ui::run_cli_quarantine_orphans_with_opts(
+            &profile,
+            age_hours,
+            &orphan_opts,
+            yes,
+        );
+    }
+
+    if quarantine_shims {
+        return ui::run_cli_quarantine_shims(&profile, age_hours, yes);
     }
 
     if sessions {
@@ -353,7 +615,13 @@ fn run() -> i32 {
                 selected[cat.idx()] = cat.default_selected();
             }
         }
-        return ui::run_cli_clean(&profile, &selected, age_hours, yes);
+        return ui::run_cli_clean_with_opts(
+            &profile,
+            &selected,
+            age_hours,
+            &clean_opts,
+            yes,
+        );
     }
 
     ui::run_interactive(&profile)

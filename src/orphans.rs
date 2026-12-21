@@ -90,6 +90,8 @@ const GENERIC_TOKENS: &[&str] = &[
 
 /// Token di produttori/servizi di sistema: una cartella che li contiene non
 /// viene mai proposta automaticamente.
+/// Note: `history`, `speech`, `vs revo group` e `metaxr` restano protetti da
+/// `EXACT_SKIP` senza bloccare nomi estranei che contengono parole brevi.
 const PROTECTED_TOKENS: &[&str] = &[
     "microsoft",
     "windows",
@@ -124,9 +126,7 @@ const PROTECTED_TOKENS: &[&str] = &[
     "comms",
     "connecteddevicesplatform",
     "isolatedstorage",
-    "history",
     "publishers",
-    "speech",
     "crashdumps",
     "d3dscache",
     "virtualstore",
@@ -136,10 +136,21 @@ const PROTECTED_TOKENS: &[&str] = &[
     "toastnotificationmanagercompat",
     "peerdistrepub",
     "tergo",
-    "vs",
-    "revo",
-    "meta",
     "proteus",
+];
+
+const JETBRAINS_IDE_PREFIXES: &[&str] = &[
+    "intellijidea",
+    "pycharm",
+    "webstorm",
+    "rider",
+    "clion",
+    "goland",
+    "rustrover",
+    "datagrip",
+    "phpstorm",
+    "rubymine",
+    "dataspell",
 ];
 
 /// Nomi (in minuscolo) di cartelle di tooling/sistema che non sono residui di
@@ -258,12 +269,48 @@ pub struct QuestionableItem {
     pub reason: &'static str,
 }
 
+#[derive(Clone, Debug)]
+pub struct SkippedFolder {
+    pub base: BaseKind,
+    pub name: String,
+    pub subpath: Option<&'static str>,
+    pub reason: String,
+}
+
+impl SkippedFolder {
+    pub fn display_path(&self) -> String {
+        match self.subpath {
+            Some(parent) => format!("{}\\{}\\{}", self.base.label(), parent, self.name),
+            None => format!("{}\\{}", self.base.label(), self.name),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct OrphanShim {
+    pub path: PathBuf,
+    pub name: String,
+    pub bytes: u64,
+    pub idle_days: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct OrphanScanOptions {
+    /// Abbassa la soglia di visualizzazione delle voci "in forse" da 90 a 30 giorni.
+    /// Non influisce sui residui automatici (sempre >= 30 giorni) ne' sposta nulla da solo.
+    pub include_recent_questionable: bool,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct OrphanReport {
     pub candidates: Vec<OrphanCandidate>,
     /// Voci in forse: mai spostate automaticamente, solo dopo risposta affermativa
-    /// dell'utente nella pulizia completa guidata.
+    /// dell'utente nella pulizia completa guidata o nella GUI.
     pub questionable: Vec<QuestionableItem>,
+    /// Shim `.cmd/.bat` i cui target su unita' montate non esistono piu'.
+    pub orphan_shims: Vec<OrphanShim>,
+    /// Cartelle AppData escluse e motivo esatto (usato da `--explain`, `D` e GUI).
+    pub skipped: Vec<SkippedFolder>,
     pub notes: Vec<String>,
 }
 
@@ -304,6 +351,7 @@ fn tokenize(raw: &str) -> (Vec<String>, String) {
 }
 
 struct NameEvidence {
+    raw: String,
     tokens: HashSet<String>,
     compact: String,
 }
@@ -349,6 +397,7 @@ impl Evidence {
             return;
         }
         self.names.push(NameEvidence {
+            raw: raw.trim().to_string(),
             tokens: tokens.into_iter().collect(),
             compact,
         });
@@ -360,6 +409,7 @@ impl Evidence {
             return;
         }
         self.registered_names.push(NameEvidence {
+            raw: raw.trim().to_string(),
             tokens: tokens.into_iter().collect(),
             compact,
         });
@@ -372,24 +422,27 @@ impl Evidence {
         }
     }
 
-    /// Vero se la cartella va esclusa dalla quarantena automatica.
+    /// Restituisce il motivo esatto per cui la cartella va protetta, oppure `None`.
     /// `candidate_path` esclude dal confronto i comandi che vivono dentro la
     /// cartella candidata stessa (prova circolare).
-    fn folder_is_protected(&self, name: &str, candidate_path: Option<&Path>) -> bool {
+    fn protection_reason(&self, name: &str, candidate_path: Option<&Path>) -> Option<String> {
         let lower = name.to_lowercase();
         let (tokens, compact) = tokenize(name);
         if tokens.is_empty() {
-            return true;
+            return Some("nome senza token alfanumerici".into());
         }
-        if tokens.iter().any(|t| self.protected.contains(t.as_str())) {
-            return true;
+        if let Some(tok) = tokens.iter().find(|t| self.protected.contains(t.as_str())) {
+            return Some(format!("token protetto '{tok}'"));
         }
-        if self.exact_skip.contains(lower.as_str()) || self.user_skip.contains(&lower) {
-            return true;
+        if self.exact_skip.contains(lower.as_str()) {
+            return Some("tooling/sistema noto (EXACT_SKIP)".into());
+        }
+        if self.user_skip.contains(&lower) {
+            return Some("esclusione locale (esclusioni.txt)".into());
         }
         // Le cartelle *-updater sono gestite dalla categoria aggiornatori.
         if lower.ends_with("-updater") {
-            return true;
+            return Some("cartella aggiornatori (*-updater, categoria 2)".into());
         }
         let significant: Vec<&String> = tokens
             .iter()
@@ -398,35 +451,47 @@ impl Evidence {
             })
             .collect();
         if significant.is_empty() {
-            return true;
+            return Some("solo token generici".into());
         }
         if let Some(paths) = self.tools.get(&compact) {
-            let has_external_tool = paths.iter().any(|tool_path| match candidate_path {
+            let ext_tool = paths.iter().find(|tool_path| match candidate_path {
                 Some(candidate) => !path_is_within(tool_path, candidate),
                 None => true,
             });
-            if has_external_tool {
-                return true;
+            if let Some(tool_path) = ext_tool {
+                let leaf = tool_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(&compact);
+                return Some(format!("comando in PATH: '{leaf}'"));
             }
         }
         for ev in &self.names {
             if ev.compact == compact {
-                return true;
+                return Some(format!("corrisponde a '{}' (match esatto)", ev.raw));
             }
             if significant
                 .iter()
                 .all(|token| ev.tokens.contains(token.as_str()))
             {
-                return true;
+                return Some(format!("corrisponde a '{}' (token in comune)", ev.raw));
             }
             let min_len = ev.compact.len().min(compact.len());
-            if min_len >= 5
+            if min_len >= 7
                 && (ev.compact.starts_with(&compact) || compact.starts_with(&ev.compact))
             {
-                return true;
+                return Some(format!(
+                    "corrisponde a '{}' (prefisso >= 7 caratteri)",
+                    ev.raw
+                ));
             }
         }
-        false
+        None
+    }
+
+    #[cfg(test)]
+    fn folder_is_protected(&self, name: &str, candidate_path: Option<&Path>) -> bool {
+        self.protection_reason(name, candidate_path).is_some()
     }
 }
 
@@ -642,8 +707,9 @@ fn looks_like_windows_path(segment: &str) -> bool {
 }
 
 /// Uno shim `.cmd/.bat` è "vivo" se almeno uno dei percorsi tra virgolette a cui
-/// punta esiste. Se non contiene percorsi riconoscibili, resta protetto per
-/// prudenza; se ne contiene solo di mancanti, è orfano.
+/// punta esiste (o sta su un'unità attualmente non montata/rete). Se non contiene
+/// percorsi riconoscibili, resta protetto per prudenza; se punta solo a file
+/// mancanti su unità presenti, è orfano.
 fn cmd_shim_is_live(path: &Path, dir: &Path) -> bool {
     let Ok(bytes) = fs::read(path) else {
         return true;
@@ -664,7 +730,18 @@ fn cmd_shim_is_live(path: &Path, dir: &Path) -> bool {
         if looks_like_windows_path(&expanded) {
             saw_candidate = true;
             let cleaned = expanded.trim().trim_matches('"');
-            if Path::new(cleaned).exists() {
+            let target = Path::new(cleaned);
+            if target.exists() {
+                return true;
+            }
+            // Se l'unita' (es. disco esterno o share rete) non e' montata, non segnalare orfano.
+            let b = cleaned.as_bytes();
+            if b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+                let drive_root = format!("{}:\\", (b[0] as char).to_ascii_uppercase());
+                if !Path::new(&drive_root).exists() {
+                    return true;
+                }
+            } else if cleaned.starts_with("\\\\") {
                 return true;
             }
         }
@@ -908,37 +985,34 @@ fn scan_tree(path: &Path, depth: u32, st: &mut TreeStats) {
     }
 }
 
-fn inspect_candidate(
-    base: BaseKind,
-    name: &str,
-    path: &Path,
-    now: SystemTime,
-    idle_hours: u64,
-) -> Option<OrphanCandidate> {
-    inspect_candidate_at(base, name, path, now, idle_hours, None)
-}
-
-fn inspect_candidate_at(
+fn inspect_candidate_reason(
     base: BaseKind,
     name: &str,
     path: &Path,
     now: SystemTime,
     idle_hours: u64,
     subpath: Option<&'static str>,
-) -> Option<OrphanCandidate> {
-    let meta = fs::symlink_metadata(path).ok()?;
+) -> Result<OrphanCandidate, String> {
+    let meta = fs::symlink_metadata(path).map_err(|_| "accesso negato o non presente".to_string())?;
     if !meta.is_dir() || win::is_reparse(&meta) {
-        return None;
+        return Err("reparse point o non e' una cartella".to_string());
     }
     let mut stats = TreeStats::default();
     scan_tree(path, 0, &mut stats);
     if stats.incomplete {
-        return None;
+        return Err("lettura incompleta (accesso negato o profondita' > 64)".to_string());
     }
-    let latest = stats.latest?;
+    let latest = stats
+        .latest
+        .ok_or_else(|| "data ultima modifica non leggibile".to_string())?;
     let age = now.duration_since(latest).unwrap_or(Duration::ZERO);
-    if age < Duration::from_secs(idle_hours.saturating_mul(3600)) {
-        return None;
+    let min_age = Duration::from_secs(idle_hours.saturating_mul(3600));
+    if age < min_age {
+        let idle_days = age.as_secs() / 86_400;
+        let req_days = idle_hours.div_ceil(24);
+        return Err(format!(
+            "sotto soglia di inattivita' ({idle_days} g < {req_days} g)"
+        ));
     }
     let mut hints = Vec::new();
     if stats.save_hint {
@@ -950,7 +1024,7 @@ fn inspect_candidate_at(
     if stats.exports_hint {
         hints.push("esportazioni");
     }
-    Some(OrphanCandidate {
+    Ok(OrphanCandidate {
         base,
         name: name.to_string(),
         subpath,
@@ -960,6 +1034,28 @@ fn inspect_candidate_at(
         idle_days: age.as_secs() / 86_400,
         hints,
     })
+}
+
+fn inspect_candidate_at(
+    base: BaseKind,
+    name: &str,
+    path: &Path,
+    now: SystemTime,
+    idle_hours: u64,
+    subpath: Option<&'static str>,
+) -> Option<OrphanCandidate> {
+    inspect_candidate_reason(base, name, path, now, idle_hours, subpath).ok()
+}
+
+#[cfg(test)]
+fn inspect_candidate(
+    base: BaseKind,
+    name: &str,
+    path: &Path,
+    now: SystemTime,
+    idle_hours: u64,
+) -> Option<OrphanCandidate> {
+    inspect_candidate_at(base, name, path, now, idle_hours, None)
 }
 
 fn extract_json_string(text: &str, key: &str) -> Option<String> {
@@ -1020,8 +1116,98 @@ fn active_android_studio_data_dirs() -> Vec<String> {
     active
 }
 
-/// Analisi in sola lettura dei residui AppData. Non modifica nulla.
-pub fn scan_orphans(age_hours: u64, workers: usize) -> OrphanReport {
+/// Nomi cartella dati (`dataDirectoryName`) delle versioni degli IDE JetBrains
+/// realmente installate, lette da `product-info.json`.
+fn active_jetbrains_data_dirs(local: &Path) -> Vec<String> {
+    let mut active: Vec<String> = Vec::new();
+    let mut roots: Vec<PathBuf> = Vec::new();
+    for var in ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"] {
+        if let Some(root) = env_path(var) {
+            let jb = root.join("JetBrains");
+            if !roots.iter().any(|existing| existing == &jb) {
+                roots.push(jb);
+            }
+        }
+    }
+    roots.push(local.join("Programs"));
+    roots.push(local.join("Programs").join("JetBrains"));
+    for root in roots {
+        let Ok(rd) = fs::read_dir(&root) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if !meta.is_dir() || win::is_reparse(&meta) {
+                continue;
+            }
+            let Ok(info) = fs::read_to_string(path.join("product-info.json")) else {
+                continue;
+            };
+            if let Some(data_dir) = extract_json_string(&info, "dataDirectoryName") {
+                active.push(data_dir.to_lowercase());
+            }
+        }
+    }
+    active.sort();
+    active.dedup();
+    active
+}
+
+fn is_versioned_jetbrains_dir(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    JETBRAINS_IDE_PREFIXES
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
+        && lower.chars().any(|c| c.is_ascii_digit())
+}
+
+fn collect_orphan_shim_info(paths: &[PathBuf], now: SystemTime) -> Vec<OrphanShim> {
+    let mut seen = HashSet::new();
+    let mut shims = Vec::new();
+    for path in paths {
+        let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+            continue;
+        };
+        let key = path.to_string_lossy().to_lowercase();
+        if !seen.insert(key) {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(path) else {
+            continue;
+        };
+        if !meta.is_file() || win::is_reparse(&meta) {
+            continue;
+        }
+        let stamp = match (meta.modified().ok(), meta.created().ok()) {
+            (Some(m), Some(c)) => Some(if m >= c { m } else { c }),
+            (Some(m), None) => Some(m),
+            (None, Some(c)) => Some(c),
+            (None, None) => None,
+        };
+        let idle_days = stamp
+            .and_then(|t| now.duration_since(t).ok())
+            .map(|d| d.as_secs() / 86_400)
+            .unwrap_or(0);
+        shims.push(OrphanShim {
+            path: path.clone(),
+            name,
+            bytes: meta.len(),
+            idle_days,
+        });
+    }
+    shims.sort_by_key(|a| a.name.to_lowercase());
+    shims
+}
+
+/// Analisi in sola lettura dei residui AppData con opzioni. Non modifica nulla.
+pub fn scan_orphans_with_opts(
+    age_hours: u64,
+    workers: usize,
+    opts: &OrphanScanOptions,
+) -> OrphanReport {
     let mut report = OrphanReport::default();
     let Some(local) = env_path("LOCALAPPDATA") else {
         report
@@ -1054,22 +1240,21 @@ pub fn scan_orphans(age_hours: u64, workers: usize) -> OrphanReport {
         );
         return report;
     };
-    if !evidence.orphan_shims.is_empty() {
-        let mut seen = HashSet::new();
-        let names: Vec<String> = evidence
+    let now = SystemTime::now();
+    report.orphan_shims = collect_orphan_shim_info(&evidence.orphan_shims, now);
+    if !report.orphan_shims.is_empty() {
+        let names: Vec<&str> = report
             .orphan_shims
             .iter()
-            .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
-            .filter(|name| seen.insert(name.to_ascii_lowercase()))
+            .map(|s| s.name.as_str())
             .take(8)
             .collect();
         report.notes.push(format!(
-            "Shim di comandi orfani (target mancante, lasciati dove sono): {}",
+            "Shim di comandi orfani (target mancante, spostabili in quarantena da L/GUI): {}",
             names.join(", ")
         ));
     }
 
-    let now = SystemTime::now();
     let idle_hours = age_hours.max(MIN_ORPHAN_IDLE_HOURS);
 
     // Filtro economico prima di qualunque lettura ricorsiva.
@@ -1093,10 +1278,25 @@ pub fn scan_orphans(age_hours: u64, workers: usize) -> OrphanReport {
             let Ok(meta) = fs::symlink_metadata(&path) else {
                 continue;
             };
-            if !meta.is_dir() || win::is_reparse(&meta) {
+            if !meta.is_dir() {
                 continue;
             }
-            if evidence.folder_is_protected(&name, Some(&path)) {
+            if win::is_reparse(&meta) {
+                report.skipped.push(SkippedFolder {
+                    base,
+                    name,
+                    subpath: None,
+                    reason: "collegamento/junction (reparse point)".into(),
+                });
+                continue;
+            }
+            if let Some(reason) = evidence.protection_reason(&name, Some(&path)) {
+                report.skipped.push(SkippedFolder {
+                    base,
+                    name,
+                    subpath: None,
+                    reason,
+                });
                 continue;
             }
             let lower = name.to_lowercase();
@@ -1105,6 +1305,12 @@ pub fn scan_orphans(age_hours: u64, workers: usize) -> OrphanReport {
                 BaseKind::Local => &evidence.owned_local,
             };
             if owned.contains(&lower) {
+                report.skipped.push(SkippedFolder {
+                    base,
+                    name,
+                    subpath: None,
+                    reason: "cartella di installazione/processo attivo in AppData".into(),
+                });
                 continue;
             }
             dirs_to_inspect.push((base, name, path));
@@ -1128,20 +1334,75 @@ pub fn scan_orphans(age_hours: u64, workers: usize) -> OrphanReport {
                     continue;
                 }
                 if active_android.contains(&name.to_lowercase()) {
+                    report.skipped.push(SkippedFolder {
+                        base,
+                        name,
+                        subpath: Some("Google"),
+                        reason: "versione Android Studio attiva (product-info.json)".into(),
+                    });
                     continue;
                 }
                 let path = entry.path();
-                let Some(candidate) = inspect_candidate_at(
+                match inspect_candidate_reason(
                     base,
                     &name,
                     &path,
                     now,
                     idle_hours,
                     Some("Google"),
-                ) else {
+                ) {
+                    Ok(candidate) => report.candidates.push(candidate),
+                    Err(reason) => report.skipped.push(SkippedFolder {
+                        base,
+                        name,
+                        subpath: Some("Google"),
+                        reason,
+                    }),
+                }
+            }
+        }
+    }
+
+    // Regola mirata JetBrains (stesso principio product-info.json):
+    // proposta solo se almeno un IDE JetBrains installato e' verificabile.
+    let active_jb = active_jetbrains_data_dirs(&local);
+    if !active_jb.is_empty() {
+        for (base, dir) in [(BaseKind::Roaming, &roaming), (BaseKind::Local, &local)] {
+            let jb_dir = dir.join("JetBrains");
+            let Ok(rd) = fs::read_dir(&jb_dir) else {
+                continue;
+            };
+            for entry in rd.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if !is_versioned_jetbrains_dir(&name) {
                     continue;
-                };
-                report.candidates.push(candidate);
+                }
+                if active_jb.contains(&name.to_lowercase()) {
+                    report.skipped.push(SkippedFolder {
+                        base,
+                        name,
+                        subpath: Some("JetBrains"),
+                        reason: "versione IDE JetBrains attiva (product-info.json)".into(),
+                    });
+                    continue;
+                }
+                let path = entry.path();
+                match inspect_candidate_reason(
+                    base,
+                    &name,
+                    &path,
+                    now,
+                    idle_hours,
+                    Some("JetBrains"),
+                ) {
+                    Ok(candidate) => report.candidates.push(candidate),
+                    Err(reason) => report.skipped.push(SkippedFolder {
+                        base,
+                        name,
+                        subpath: Some("JetBrains"),
+                        reason,
+                    }),
+                }
             }
         }
     }
@@ -1152,32 +1413,46 @@ pub fn scan_orphans(age_hours: u64, workers: usize) -> OrphanReport {
         let thread_count = workers.max(1).min(dirs_to_inspect.len());
         let collected: std::sync::Mutex<Vec<OrphanCandidate>> =
             std::sync::Mutex::new(Vec::new());
+        let skipped_inspected: std::sync::Mutex<Vec<SkippedFolder>> =
+            std::sync::Mutex::new(Vec::new());
         std::thread::scope(|scope| {
             for _ in 0..thread_count {
                 scope.spawn(|| {
-                    let mut local = Vec::new();
+                    let mut local_cands = Vec::new();
+                    let mut local_skips = Vec::new();
                     loop {
                         let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         if idx >= dirs_to_inspect.len() {
                             break;
                         }
                         let (base, name, path) = &dirs_to_inspect[idx];
-                        if let Some(candidate) =
-                            inspect_candidate(*base, name, path, now, idle_hours)
-                        {
-                            local.push(candidate);
+                        match inspect_candidate_reason(*base, name, path, now, idle_hours, None) {
+                            Ok(candidate) => local_cands.push(candidate),
+                            Err(reason) => local_skips.push(SkippedFolder {
+                                base: *base,
+                                name: name.clone(),
+                                subpath: None,
+                                reason,
+                            }),
                         }
                     }
                     collected
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .extend(local);
+                        .extend(local_cands);
+                    skipped_inspected
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .extend(local_skips);
                 });
             }
         });
         report
             .candidates
             .extend(collected.into_inner().unwrap_or_else(|e| e.into_inner()));
+        report
+            .skipped
+            .extend(skipped_inspected.into_inner().unwrap_or_else(|e| e.into_inner()));
     }
 
     report.candidates.sort_by(|a, b| {
@@ -1185,8 +1460,15 @@ pub fn scan_orphans(age_hours: u64, workers: usize) -> OrphanReport {
             .cmp(&a.bytes)
             .then_with(|| a.display_path().cmp(&b.display_path()))
     });
-    report.questionable = collect_questionable(&local, &roaming, &evidence, now, idle_hours);
+    report.skipped.sort_by_key(|a| a.display_path());
+    report.questionable =
+        collect_questionable(&local, &roaming, &evidence, now, idle_hours, opts);
     report
+}
+
+/// Analisi in sola lettura dei residui AppData con opzioni predefinite.
+pub fn scan_orphans(age_hours: u64, workers: usize) -> OrphanReport {
+    scan_orphans_with_opts(age_hours, workers, &OrphanScanOptions::default())
 }
 
 /// Voci "in forse": produttori noti senza app registrate, nomi generici,
@@ -1198,9 +1480,14 @@ fn collect_questionable(
     evidence: &Evidence,
     now: SystemTime,
     idle_hours: u64,
+    opts: &OrphanScanOptions,
 ) -> Vec<QuestionableItem> {
     let mut items: Vec<QuestionableItem> = Vec::new();
-    let q_idle = idle_hours.max(QUESTIONABLE_IDLE_HOURS);
+    let q_idle = if opts.include_recent_questionable {
+        idle_hours.max(MIN_ORPHAN_IDLE_HOURS)
+    } else {
+        idle_hours.max(QUESTIONABLE_IDLE_HOURS)
+    };
 
     for (base, dir) in [(BaseKind::Roaming, roaming), (BaseKind::Local, local)] {
         let Ok(rd) = fs::read_dir(dir) else {
@@ -1714,6 +2001,21 @@ pub fn quarantine_items(items: &[OrphanCandidate]) -> QuarantineMoveResult {
     };
     let stamp = win::local_timestamp_compact();
     quarantine_into(&root, items, &stamp)
+}
+
+/// Quarantena per shim `.cmd/.bat` orfani, con stesso manifest e ripristino.
+pub fn quarantine_shims(shims: &[OrphanShim]) -> QuarantineMoveResult {
+    let items: Vec<ExternalQuarantineItem> = shims
+        .iter()
+        .map(|shim| ExternalQuarantineItem {
+            source: shim.path.clone(),
+            display: format!("Shim · {}", shim.name),
+            kind: "Shim".to_string(),
+            bytes: shim.bytes,
+            files: 1,
+        })
+        .collect();
+    quarantine_external(&items)
 }
 
 /// Quarantena per file/cartelle esterne (es. sessioni CLI AI), stesso manifest.
@@ -2251,5 +2553,35 @@ mod tests {
         assert!(ev.folder_is_protected("CustomApp", None));
         assert!(ev.folder_is_protected("otherbuild", None));
         assert!(!ev.folder_is_protected("UnlistedApp", None));
+    }
+
+    #[test]
+    fn protection_reason_explains_exact_rule_and_avoids_short_false_positives() {
+        let mut ev = Evidence::new();
+        ev.add_name("StudioAlpha");
+        // Token troppo brevi non sono piu' in PROTECTED_TOKENS: solo EXACT_SKIP.
+        assert!(!ev.folder_is_protected("vs-notes", None));
+        assert!(!ev.folder_is_protected("metabase", None));
+        assert!(!ev.folder_is_protected("my-history-app", None));
+        assert!(ev.folder_is_protected("history", None));
+        assert!(ev.folder_is_protected("speech", None));
+        assert!(ev.folder_is_protected("metaxr", None));
+        assert!(ev.folder_is_protected("VS Revo Group", None));
+
+        // Prefisso < 7 caratteri non blocca piu' cartelle non correlate.
+        let mut ev2 = Evidence::new();
+        ev2.add_name("PlutoApp");
+        assert!(!ev2.folder_is_protected("Pluto", None));
+        let reason = ev
+            .protection_reason("Microsoft", None)
+            .expect("Microsoft deve essere protetta");
+        assert!(reason.contains("microsoft"));
+        let exact = ev
+            .protection_reason("history", None)
+            .expect("history deve essere protetta");
+        assert!(exact.contains("EXACT_SKIP"));
+        assert!(is_versioned_jetbrains_dir("PyCharm2024.3"));
+        assert!(!is_versioned_jetbrains_dir("Toolbox"));
+        assert!(!is_versioned_jetbrains_dir("ConsentOptions"));
     }
 }

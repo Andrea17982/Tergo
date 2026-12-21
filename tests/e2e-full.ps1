@@ -1,4 +1,4 @@
-# Test end-to-end della pulizia completa guidata (--full) in completo isolamento.
+﻿# Test end-to-end della pulizia completa guidata (--full) in completo isolamento.
 # Le risposte sono: Fase 1 SI, Fase 2 SI, Cestino NO, Fase 5 sessioni AI SI,
 # elemento in forse (Adobe) SI. USERPROFILE, APPDATA, LOCALAPPDATA e PATH sono
 # finti: nessun dato reale (sessioni AI, Docker, Cestino) puo' essere toccato.
@@ -76,7 +76,17 @@ try {
     $previousLocal = $env:LOCALAPPDATA
     $previousRoaming = $env:APPDATA
     $previousPath = $env:PATH
-    $answers = "SI`nSI`nNO`nSI`nSI`n"
+    # Il Cestino reale puo' essere vuoto o pieno (o 0 in sandbox): adatta le
+    # risposte in modo deterministico senza svuotarlo mai.
+    $rbItems = 0
+    try {
+        $shell = New-Object -ComObject Shell.Application
+        $rbFolder = $shell.Namespace(10)
+        if ($null -ne $rbFolder) { $rbItems = @($rbFolder.Items()).Count }
+    } catch {
+        $rbItems = 0
+    }
+    $answers = if ($rbItems -gt 0) { "SI`nSI`nNO`nSI`nSI`n" } else { "SI`nSI`nSI`nSI`n" }
     $output = ''
     $code = $null
     try {
@@ -97,7 +107,11 @@ try {
     if ($code -ne 0) { throw "--full: exit code $code`n$output" }
     if ($output -notmatch 'Pulizia completa guidata') { throw "Intestazione mancante`n$output" }
     if ($output -notmatch 'RISCHIO: cartella di produttore noto \(Adobe\)') { throw "Domanda in forse Adobe mancante`n$output" }
-    if ($output -notmatch 'Cestino lasciato intatto') { throw "Il Cestino non doveva essere svuotato`n$output" }
+    if ($rbItems -gt 0) {
+        if ($output -notmatch 'Cestino lasciato intatto') { throw "Il Cestino non doveva essere svuotato`n$output" }
+    } else {
+        if ($output -notmatch 'Cestino: già vuoto\.') { throw "Riga Cestino vuoto mancante`n$output" }
+    }
     if ($output -notmatch 'Docker non attivo o non installato') { throw "Docker non doveva essere rilevato nel PATH finto`n$output" }
     if ($output -notmatch 'Fase 5 - Sessioni AI concluse') { throw "Fase 5 sessioni AI mancante`n$output" }
     if ($output -notmatch 'Pulizia sessioni AI terminata') { throw "Pulizia sessioni AI non eseguita`n$output" }

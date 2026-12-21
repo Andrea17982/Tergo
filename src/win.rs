@@ -899,7 +899,8 @@ pub fn process_is_alive(pid: u32) -> bool {
     }
 }
 
-/// Rimuove l'attributo sola lettura (usato solo dentro la quarantena dell'app).
+/// Rimuove l'attributo sola lettura da un file regolare non-reparse.
+/// Usato nella quarantena dell'app e (solo con conferma esplicita) in `devcache`.
 pub fn clear_readonly(path: &Path) -> bool {
     const INVALID_FILE_ATTRIBUTES: u32 = 0xFFFF_FFFF;
     let path_w = wide_path(path);
@@ -908,10 +909,35 @@ pub fn clear_readonly(path: &Path) -> bool {
         if attrs == INVALID_FILE_ATTRIBUTES {
             return false;
         }
+        if attrs & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY) != 0 {
+            return false;
+        }
         if attrs & FILE_ATTRIBUTE_READONLY == 0 {
             return true;
         }
         SetFileAttributesW(path_w.as_ptr(), attrs & !FILE_ATTRIBUTE_READONLY) != 0
+    }
+}
+
+/// Apre una URI o risorsa Shell (es. `ms-settings:storagepolicies`) con
+/// l'handler ufficiale di Windows. Non modifica registro o file.
+pub fn open_shell_uri(uri: &str) -> Result<(), isize> {
+    let verb = wide("open");
+    let target = wide(uri);
+    let rc = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            target.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            1, // SW_SHOWNORMAL
+        )
+    };
+    if rc > 32 {
+        Ok(())
+    } else {
+        Err(rc)
     }
 }
 
