@@ -1,0 +1,83 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 176" width="960" height="176" role="img" aria-label="Flusso di sicurezza SlimClean: scansione sola lettura, soglia eta, verifica handle e prove, eliminazione sicura o quarantena con manifest">
+  <defs>
+    <linearGradient id="pbg" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#0c1219"/>
+      <stop offset="100%" stop-color="#0e1620"/>
+    </linearGradient>
+    <linearGradient id="lineGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="50%" stop-color="#22d3ee"/>
+      <stop offset="100%" stop-color="#34d399"/>
+    </linearGradient>
+    <style>
+      .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace; }
+      @keyframes packetMove {
+        0% { transform: translateX(0px); opacity: 0; }
+        8% { opacity: 1; }
+        90% { opacity: 1; }
+        100% { transform: translateX(708px); opacity: 0; }
+      }
+      @keyframes nodeGlow {
+        0%, 100% { stroke-opacity: 0.45; }
+        50% { stroke-opacity: 1; }
+      }
+      .packet { animation: packetMove 4.2s ease-in-out infinite; }
+      .n1 { animation: nodeGlow 4.2s ease-in-out infinite; animation-delay: 0s; }
+      .n2 { animation: nodeGlow 4.2s ease-in-out infinite; animation-delay: 1.05s; }
+      .n3 { animation: nodeGlow 4.2s ease-in-out infinite; animation-delay: 2.1s; }
+      .n4 { animation: nodeGlow 4.2s ease-in-out infinite; animation-delay: 3.15s; }
+      @media (prefers-reduced-motion: reduce) {
+        .packet, .n1, .n2, .n3, .n4 { animation: none; }
+        .packet { opacity: 0; }
+      }
+    </style>
+  </defs>
+
+  <rect x="1" y="1" width="958" height="174" rx="16" fill="url(#pbg)" stroke="#1e293b" stroke-width="1.4"/>
+
+  <!-- Connecting rail -->
+  <line x1="126" y1="74" x2="834" y2="74" stroke="#1e293b" stroke-width="3" stroke-linecap="round"/>
+  <line x1="126" y1="74" x2="834" y2="74" stroke="url(#lineGrad)" stroke-width="1.5" stroke-dasharray="5 7" opacity="0.65"/>
+
+  <!-- Travelling signal -->
+  <g class="packet">
+    <circle cx="126" cy="74" r="5" fill="#38bdf8"/>
+    <circle cx="126" cy="74" r="10" fill="#38bdf8" opacity="0.22"/>
+  </g>
+
+  <!-- Step 1 -->
+  <g transform="translate(28, 34)">
+    <rect class="n1" x="0" y="0" width="196" height="82" rx="11" fill="#101924" stroke="#38bdf8" stroke-width="1.3"/>
+    <text x="18" y="27" class="mono" font-size="11" fill="#38bdf8">01 · ANALISI</text>
+    <text x="18" y="49" class="sans" font-size="14" font-weight="600" fill="#f1f5f9">Sola lettura</text>
+    <text x="18" y="68" class="mono" font-size="10.5" fill="#94a3b8">radici autorizzate</text>
+  </g>
+
+  <!-- Step 2 -->
+  <g transform="translate(264, 34)">
+    <rect class="n2" x="0" y="0" width="196" height="82" rx="11" fill="#101924" stroke="#22d3ee" stroke-width="1.3"/>
+    <text x="18" y="27" class="mono" font-size="11" fill="#22d3ee">02 · SOGLIA</text>
+    <text x="18" y="49" class="sans" font-size="14" font-weight="600" fill="#f1f5f9">Eta' &amp; reparse</text>
+    <text x="18" y="68" class="mono" font-size="10.5" fill="#94a3b8">>=24h cache · >=30g app</text>
+  </g>
+
+  <!-- Step 3 -->
+  <g transform="translate(500, 34)">
+    <rect class="n3" x="0" y="0" width="196" height="82" rx="11" fill="#101924" stroke="#2dd4bf" stroke-width="1.3"/>
+    <text x="18" y="27" class="mono" font-size="11" fill="#2dd4bf">03 · VERIFICA</text>
+    <text x="18" y="49" class="sans" font-size="14" font-weight="600" fill="#f1f5f9">Handle &amp; prove</text>
+    <text x="18" y="68" class="mono" font-size="10.5" fill="#94a3b8">in uso / git / PID -> skip</text>
+  </g>
+
+  <!-- Step 4 -->
+  <g transform="translate(736, 34)">
+    <rect class="n4" x="0" y="0" width="196" height="82" rx="11" fill="#101924" stroke="#34d399" stroke-width="1.3"/>
+    <text x="18" y="27" class="mono" font-size="11" fill="#34d399">04 · AZIONE</text>
+    <text x="18" y="49" class="sans" font-size="14" font-weight="600" fill="#f1f5f9">Elimina o quarantena</text>
+    <text x="18" y="68" class="mono" font-size="10.5" fill="#94a3b8">manifest.tsv + rollback</text>
+  </g>
+
+  <!-- Bottom note -->
+  <text x="480" y="148" class="mono" font-size="11" fill="#64748b" text-anchor="middle">no remove_dir_all · no symlink seguiti · no modifiche a registro, servizi o SysMain</text>
+</svg>

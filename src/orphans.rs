@@ -1,0 +1,2255 @@
+//! Rilevamento dei residui di app disinstallate in `%APPDATA%` e `%LOCALAPPDATA%`
+//! e quarantena reversibile.
+//!
+//! Un candidato viene proposto solo se:
+//!  - non e' una cartella di sistema, di un produttore hardware/software noto o
+//!    di uno strumento di sviluppo condiviso;
+//!  - non corrisponde a nessuna app installata (registro, Program Files,
+//!    Programs, Start Menu, Appx, WinGet, PATH, processi in esecuzione);
+//!  - non e' la cartella dati di un'app il cui eseguibile installato vive
+//!    dentro AppData (es. Helium in `Local\imput`);
+//!  - non e' un progetto presente nelle radici delle unita' fisse (es.
+//!    `D:\Demo Game` protegge `DemoGame` / `DemoGameA7`);
+//!  - non viene modificata da almeno 30 giorni (o dalla soglia piu' alta).
+//!
+//! La pulizia non cancella nulla: sposta le cartelle in
+//! `%LOCALAPPDATA%\SlimClean\Quarantena\batch-<data>` con un manifest, cosi'
+//! ogni elemento puo' essere ripristinato nella posizione originale.
+
+use crate::win;
+use std::collections::{HashMap, HashSet};
+use std::env;
+use std::fs;
+use std::io;
+use std::os::windows::fs::MetadataExt;
+use std::path::{Component, Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+/// Inattivita' minima per proporre automaticamente un residuo AppData.
+pub const MIN_ORPHAN_IDLE_HOURS: u64 = 24 * 30;
+/// Inattivita' minima per le voci "in forse" (produttori noti, nomi generici).
+pub const QUESTIONABLE_IDLE_HOURS: u64 = 24 * 90;
+const MAX_DEPTH: u32 = 64;
+
+/// Produttori software noti che possono lasciare cartelle anche senza app
+/// registrate: non vengono mai proposti automaticamente, solo "in forse".
+const AMBIGUOUS_VENDOR_TOKENS: &[&str] = &["adobe", "mozilla"];
+/// Nomi troppo generici per decidere automaticamente.
+const GENERIC_APP_NAMES: &[&str] = &["client", "desktop", "electron"];
+
+const GENERIC_TOKENS: &[&str] = &[
+    "com",
+    "io",
+    "org",
+    "net",
+    "github",
+    "www",
+    "app",
+    "apps",
+    "application",
+    "applications",
+    "client",
+    "desktop",
+    "electron",
+    "data",
+    "cache",
+    "caches",
+    "temp",
+    "temporary",
+    "default",
+    "user",
+    "users",
+    "home",
+    "system",
+    "windows",
+    "common",
+    "shared",
+    "package",
+    "packages",
+    "program",
+    "programs",
+    "software",
+    "service",
+    "services",
+    "helper",
+    "runtime",
+    "tools",
+    "tool",
+    "update",
+    "updater",
+    "setup",
+    "installer",
+    "portable",
+    "files",
+    "file",
+    "docs",
+    "documents",
+    "library",
+    "libraries",
+];
+
+/// Token di produttori/servizi di sistema: una cartella che li contiene non
+/// viene mai proposta automaticamente.
+const PROTECTED_TOKENS: &[&str] = &[
+    "microsoft",
+    "windows",
+    "google",
+    "mozilla",
+    "adobe",
+    "nvidia",
+    "intel",
+    "amd",
+    "realtek",
+    "lenovo",
+    "hp",
+    "hewlett",
+    "dell",
+    "alienware",
+    "asus",
+    "samsung",
+    "apple",
+    "dolby",
+    "xerox",
+    "razer",
+    "logi",
+    "logitech",
+    "goodix",
+    "synaptics",
+    "steam",
+    "valve",
+    "docker",
+    "wsl",
+    "sentry",
+    "squirrel",
+    "comms",
+    "connecteddevicesplatform",
+    "isolatedstorage",
+    "history",
+    "publishers",
+    "speech",
+    "crashdumps",
+    "d3dscache",
+    "virtualstore",
+    "placeholdertilelogofolder",
+    "identityservice",
+    "identitynexusintegration",
+    "toastnotificationmanagercompat",
+    "peerdistrepub",
+    "slimclean",
+    "vs",
+    "revo",
+    "meta",
+    "proteus",
+];
+
+/// Nomi (in minuscolo) di cartelle di tooling/sistema che non sono residui di
+/// app disinstallate: cache sviluppatore, SDK, progetti in build, ecc.
+const EXACT_SKIP: &[&str] = &[
+    "temp",
+    "packages",
+    "programs",
+    "npm",
+    "npm-cache",
+    "uv",
+    "pip",
+    "nuget",
+    "node-gyp",
+    "create-next-app-nodejs",
+    "nextjs-nodejs",
+    "checkpoint-nodejs",
+    "prisma",
+    "prisma-nodejs",
+    "swc",
+    "tauri",
+    "vitest",
+    "deno",
+    "electron",
+    "electron-builder",
+    "ms-playwright",
+    "azurefunctionstools",
+    "com.vercel.cli",
+    "github cli",
+    "copilot",
+    "github-copilot",
+    "claude-cli-nodejs",
+    "opencode",
+    "main.kts.compiled.cache",
+    "kotlin",
+    "android",
+    "dbg",
+    "symbols",
+    "symbolsourcesymbols",
+    "sourceserver",
+    "vs revo group",
+    "packagemanagement",
+    "package cache",
+    "winutil",
+    "ngrok",
+    "metaxr",
+    "squirreltemp",
+    "crashdumps",
+    "d3dscache",
+    "connecteddevicesplatform",
+    "isolatedstorage",
+    "virtualstore",
+    "history",
+    "comms",
+    "publishers",
+    "speech",
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BaseKind {
+    Roaming,
+    Local,
+}
+
+impl BaseKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            BaseKind::Roaming => "Roaming",
+            BaseKind::Local => "Local",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct OrphanCandidate {
+    pub base: BaseKind,
+    pub name: String,
+    /// Sotto-cartella intermedia (es. `Google` per i profili Android Studio).
+    pub subpath: Option<&'static str>,
+    pub path: PathBuf,
+    pub bytes: u64,
+    pub files: u64,
+    pub idle_days: u64,
+    pub hints: Vec<&'static str>,
+}
+
+impl OrphanCandidate {
+    pub fn display_path(&self) -> String {
+        match self.subpath {
+            Some(parent) => format!("{}\\{}\\{}", self.base.label(), parent, self.name),
+            None => format!("{}\\{}", self.base.label(), self.name),
+        }
+    }
+
+    /// Etichetta usata nel manifest e nella quarantena per ricostruire il
+    /// percorso originale mostrato all'utente.
+    fn manifest_kind(&self) -> String {
+        match self.subpath {
+            Some(parent) => format!("{}\\{}", self.base.label(), parent),
+            None => self.base.label().to_string(),
+        }
+    }
+
+    pub fn hint_label(&self) -> String {
+        if self.hints.is_empty() {
+            "-".to_string()
+        } else {
+            self.hints.join(", ")
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct QuestionableItem {
+    pub candidate: OrphanCandidate,
+    pub reason: &'static str,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct OrphanReport {
+    pub candidates: Vec<OrphanCandidate>,
+    /// Voci in forse: mai spostate automaticamente, solo dopo risposta affermativa
+    /// dell'utente nella pulizia completa guidata.
+    pub questionable: Vec<QuestionableItem>,
+    pub notes: Vec<String>,
+}
+
+impl OrphanReport {
+    pub fn totals(&self) -> (u64, u64) {
+        (self.bytes(), self.files())
+    }
+
+    pub fn bytes(&self) -> u64 {
+        self.candidates.iter().map(|c| c.bytes).sum()
+    }
+
+    pub fn files(&self) -> u64 {
+        self.candidates.iter().map(|c| c.files).sum()
+    }
+}
+
+/// Giorni di inattivita' richiesti per la quarantena automatica dei residui.
+pub fn orphan_min_idle_days(age_hours: u64) -> u64 {
+    age_hours.max(MIN_ORPHAN_IDLE_HOURS).div_ceil(24)
+}
+
+fn tokenize(raw: &str) -> (Vec<String>, String) {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            current.push(ch.to_ascii_lowercase());
+        } else if !current.is_empty() {
+            tokens.push(std::mem::take(&mut current));
+        }
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    let compact = tokens.concat();
+    (tokens, compact)
+}
+
+struct NameEvidence {
+    tokens: HashSet<String>,
+    compact: String,
+}
+
+struct Evidence {
+    names: Vec<NameEvidence>,
+    /// Solo app realmente registrate (registro Uninstall, Appx/Store, WinGet):
+    /// usate per distinguere i produttori con un'app presente dai residui "in forse".
+    registered_names: Vec<NameEvidence>,
+    /// Comandi eseguibili trovati in PATH e directory simili: stem -> percorsi reali.
+    /// Il percorso serve a scartare prove "circolari" (exe dentro la stessa cartella
+    /// candidata, come `Local\Unity\bin\unity.exe` in PATH).
+    tools: HashMap<String, Vec<PathBuf>>,
+    /// Shim `.cmd/.bat` (es. `%APPDATA%\npm\vecchio-tool.cmd`) che puntano a file mancanti.
+    orphan_shims: Vec<PathBuf>,
+    owned_local: HashSet<String>,
+    owned_roaming: HashSet<String>,
+    generic: HashSet<&'static str>,
+    protected: HashSet<&'static str>,
+    exact_skip: HashSet<&'static str>,
+    user_skip: HashSet<String>,
+}
+
+impl Evidence {
+    fn new() -> Evidence {
+        Evidence {
+            names: Vec::new(),
+            registered_names: Vec::new(),
+            tools: HashMap::new(),
+            orphan_shims: Vec::new(),
+            owned_local: HashSet::new(),
+            owned_roaming: HashSet::new(),
+            generic: GENERIC_TOKENS.iter().copied().collect(),
+            protected: PROTECTED_TOKENS.iter().copied().collect(),
+            exact_skip: EXACT_SKIP.iter().copied().collect(),
+            user_skip: HashSet::new(),
+        }
+    }
+
+    fn add_name(&mut self, raw: &str) {
+        let (tokens, compact) = tokenize(raw);
+        if tokens.is_empty() {
+            return;
+        }
+        self.names.push(NameEvidence {
+            tokens: tokens.into_iter().collect(),
+            compact,
+        });
+    }
+
+    fn add_registered_name(&mut self, raw: &str) {
+        let (tokens, compact) = tokenize(raw);
+        if tokens.is_empty() {
+            return;
+        }
+        self.registered_names.push(NameEvidence {
+            tokens: tokens.into_iter().collect(),
+            compact,
+        });
+    }
+
+    fn add_tool_stem(&mut self, stem: &str, path: &Path) {
+        let (_, compact) = tokenize(stem);
+        if compact.len() >= 2 {
+            self.tools.entry(compact).or_default().push(path.to_path_buf());
+        }
+    }
+
+    /// Vero se la cartella va esclusa dalla quarantena automatica.
+    /// `candidate_path` esclude dal confronto i comandi che vivono dentro la
+    /// cartella candidata stessa (prova circolare).
+    fn folder_is_protected(&self, name: &str, candidate_path: Option<&Path>) -> bool {
+        let lower = name.to_lowercase();
+        let (tokens, compact) = tokenize(name);
+        if tokens.is_empty() {
+            return true;
+        }
+        if tokens.iter().any(|t| self.protected.contains(t.as_str())) {
+            return true;
+        }
+        if self.exact_skip.contains(lower.as_str()) || self.user_skip.contains(&lower) {
+            return true;
+        }
+        // Le cartelle *-updater sono gestite dalla categoria aggiornatori.
+        if lower.ends_with("-updater") {
+            return true;
+        }
+        let significant: Vec<&String> = tokens
+            .iter()
+            .filter(|t| {
+                !self.generic.contains(t.as_str()) && t.chars().any(|c| c.is_ascii_alphabetic())
+            })
+            .collect();
+        if significant.is_empty() {
+            return true;
+        }
+        if let Some(paths) = self.tools.get(&compact) {
+            let has_external_tool = paths.iter().any(|tool_path| match candidate_path {
+                Some(candidate) => !path_is_within(tool_path, candidate),
+                None => true,
+            });
+            if has_external_tool {
+                return true;
+            }
+        }
+        for ev in &self.names {
+            if ev.compact == compact {
+                return true;
+            }
+            if significant
+                .iter()
+                .all(|token| ev.tokens.contains(token.as_str()))
+            {
+                return true;
+            }
+            let min_len = ev.compact.len().min(compact.len());
+            if min_len >= 5
+                && (ev.compact.starts_with(&compact) || compact.starts_with(&ev.compact))
+            {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+fn env_path(name: &str) -> Option<PathBuf> {
+    env::var_os(name)
+        .map(PathBuf::from)
+        .filter(|p| !p.as_os_str().is_empty())
+}
+
+fn normalize_win_path(raw: &str) -> String {
+    raw.trim()
+        .trim_matches('"')
+        .replace('/', "\\")
+        .to_lowercase()
+}
+
+/// Se `path` sta dentro `base` (es. `%LOCALAPPDATA%`), restituisce il nome del
+/// primo componente dopo `base`, in minuscolo.
+fn top_component_under(path: &Path, base: &Path) -> Option<String> {
+    let base_norm = normalize_win_path(&base.to_string_lossy());
+    let path_norm = normalize_win_path(&path.to_string_lossy());
+    let prefix = format!("{}\\", base_norm.trim_end_matches('\\'));
+    let rest = path_norm.strip_prefix(&prefix)?;
+    let top = rest.split('\\').next().unwrap_or("");
+    if top.is_empty() || top == "." || top == ".." {
+        None
+    } else {
+        Some(top.to_string())
+    }
+}
+
+fn mark_owned_path(ev: &mut Evidence, raw_path: &str, local: &Path, roaming: &Path) {
+    let cleaned = raw_path.trim().trim_matches('"').trim();
+    if cleaned.is_empty() {
+        return;
+    }
+    let path = Path::new(cleaned);
+    if let Some(top) = top_component_under(path, local) {
+        ev.owned_local.insert(top);
+    }
+    if let Some(top) = top_component_under(path, roaming) {
+        ev.owned_roaming.insert(top);
+    }
+}
+
+fn exe_stem_from_command(command: &str) -> Option<String> {
+    let lower = command.to_lowercase();
+    let idx = lower.find(".exe")?;
+    let end = idx + 4;
+    let before = &command[..end];
+    let start = before
+        .rfind(['\\', '/', '"'])
+        .map(|i| i + 1)
+        .unwrap_or(0);
+    let stem = before[start..end - 4].trim_matches('"').trim();
+    if stem.is_empty() {
+        None
+    } else {
+        Some(stem.to_string())
+    }
+}
+
+fn collect_uninstall_key(
+    ev: &mut Evidence,
+    root: win::HKEY,
+    view: u32,
+    local: &Path,
+    roaming: &Path,
+) {
+    let path = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall";
+    let Some(key) = win::RegKey::open(root, view, path) else {
+        return;
+    };
+    for subkey_name in key.subkeys() {
+        let Some(entry) = key.subkey(&subkey_name) else {
+            continue;
+        };
+        if let Some(display) = entry.get_string("DisplayName") {
+            ev.add_name(&display);
+            ev.add_registered_name(&display);
+        }
+        if let Some(location) = entry.get_string("InstallLocation") {
+            let cleaned = location.trim().trim_matches('"').trim();
+            if !cleaned.is_empty() {
+                if let Some(folder) = Path::new(cleaned).file_name().and_then(|s| s.to_str()) {
+                    ev.add_name(folder);
+                }
+                mark_owned_path(ev, cleaned, local, roaming);
+            }
+        }
+        if let Some(icon) = entry.get_string("DisplayIcon") {
+            if let Some(stem) = exe_stem_from_command(&icon) {
+                ev.add_name(&stem);
+            }
+        }
+    }
+}
+
+fn add_dir_names(ev: &mut Evidence, dir: &Path) {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        if let Some(name) = entry.file_name().to_str() {
+            ev.add_name(name);
+        }
+    }
+}
+
+fn add_shortcuts(ev: &mut Evidence, dir: &Path, depth: u32) {
+    if depth > 6 {
+        return;
+    }
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if win::is_reparse(&meta) {
+            continue;
+        }
+        if meta.is_dir() {
+            add_shortcuts(ev, &path, depth + 1);
+        } else if meta.is_file() {
+            let lower = entry.file_name().to_string_lossy().to_lowercase();
+            if lower.ends_with(".lnk") || lower.ends_with(".url") {
+                if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                    ev.add_name(stem);
+                }
+            }
+        }
+    }
+}
+
+/// Vero se `path` coincide con `base` o sta al suo interno (case-insensitive).
+fn path_is_within(path: &Path, base: &Path) -> bool {
+    let p = normalize_win_path(&path.to_string_lossy());
+    let b = normalize_win_path(&base.to_string_lossy());
+    let b = b.trim_end_matches('\\');
+    p == b || p.starts_with(&format!("{b}\\"))
+}
+
+fn add_tools_from_dir(ev: &mut Evidence, dir: &Path) {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase());
+        if !matches!(ext.as_deref(), Some("exe" | "cmd" | "bat" | "com")) {
+            continue;
+        }
+        // Gli shim .cmd/.bat generati dai package manager possono restare dopo
+        // la cancellazione del progetto: se tutti i path a cui puntano non
+        // esistono, non sono prova di un'app installata (es. vecchio-tool.cmd).
+        if matches!(ext.as_deref(), Some("cmd" | "bat")) && !cmd_shim_is_live(&path, dir) {
+            ev.orphan_shims.push(path);
+            continue;
+        }
+        if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+            ev.add_tool_stem(stem, &path);
+        }
+    }
+}
+
+fn expand_cmd_dir_vars(segment: &str, dir: &Path) -> String {
+    let dir_slash = format!("{}\\", dir.to_string_lossy().trim_end_matches('\\'));
+    let mut out = segment.to_string();
+    for var in ["%~dp0", "%dp0%"] {
+        if out.to_ascii_lowercase().contains(var) {
+            // Sostituzione case-insensitive senza dipendenze.
+            let lower = out.to_ascii_lowercase();
+            let mut rebuilt = String::new();
+            let mut last = 0usize;
+            while let Some(pos) = lower[last..].find(var) {
+                let start = last + pos;
+                rebuilt.push_str(&out[last..start]);
+                rebuilt.push_str(&dir_slash);
+                last = start + var.len();
+            }
+            rebuilt.push_str(&out[last..]);
+            out = rebuilt;
+        }
+    }
+    out
+}
+
+fn looks_like_windows_path(segment: &str) -> bool {
+    let s = segment.trim().trim_matches('"');
+    if s.is_empty() || s.contains('%') {
+        return false;
+    }
+    let b = s.as_bytes();
+    let absolute = (b.len() > 3
+        && b[0].is_ascii_alphabetic()
+        && b[1] == b':'
+        && (b[2] == b'\\' || b[2] == b'/'))
+        || s.starts_with("\\\\");
+    if !absolute {
+        return false;
+    }
+    let leaf = s.rsplit(['\\', '/']).next().unwrap_or("");
+    leaf.contains('.') || !leaf.is_empty()
+}
+
+/// Uno shim `.cmd/.bat` è "vivo" se almeno uno dei percorsi tra virgolette a cui
+/// punta esiste. Se non contiene percorsi riconoscibili, resta protetto per
+/// prudenza; se ne contiene solo di mancanti, è orfano.
+fn cmd_shim_is_live(path: &Path, dir: &Path) -> bool {
+    let Ok(bytes) = fs::read(path) else {
+        return true;
+    };
+    if bytes.len() > 65_536 {
+        return true;
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    let mut saw_candidate = false;
+    let mut rest = text.as_ref();
+    while let Some(start) = rest.find('"') {
+        let after = &rest[start + 1..];
+        let Some(end) = after.find('"') else {
+            break;
+        };
+        let raw_segment = &after[..end];
+        let expanded = expand_cmd_dir_vars(raw_segment, dir);
+        if looks_like_windows_path(&expanded) {
+            saw_candidate = true;
+            let cleaned = expanded.trim().trim_matches('"');
+            if Path::new(cleaned).exists() {
+                return true;
+            }
+        }
+        rest = &after[end + 1..];
+    }
+    !saw_candidate
+}
+
+fn add_packages_prefix(ev: &mut Evidence, raw: &str) {
+    let prefix = raw.split('_').next().unwrap_or(raw);
+    let pretty = prefix.replace('.', " ");
+    ev.add_name(&pretty);
+    ev.add_registered_name(&pretty);
+}
+
+fn parse_user_exclusions(text: &str) -> HashSet<String> {
+    text.trim_start_matches('\u{feff}')
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(str::to_lowercase)
+        .collect()
+}
+
+/// Carica eventuali esclusioni locali dell'utente da
+/// `%LOCALAPPDATA%\SlimClean\esclusioni.txt` (una cartella per riga, `#` per commenti).
+fn load_user_exclusions(local: &Path) -> HashSet<String> {
+    let path = local.join("SlimClean").join("esclusioni.txt");
+    fs::read_to_string(path)
+        .map(|text| parse_user_exclusions(&text))
+        .unwrap_or_default()
+}
+
+fn collect_evidence(local: &Path, roaming: &Path) -> Option<Evidence> {
+    let mut ev = Evidence::new();
+    ev.user_skip = load_user_exclusions(local);
+
+    // 1. App installate nel registro (tre viste).
+    collect_uninstall_key(&mut ev, win::hkey_current_user(), win::VIEW_64, local, roaming);
+    collect_uninstall_key(&mut ev, win::hkey_current_user(), win::VIEW_32, local, roaming);
+    collect_uninstall_key(&mut ev, win::hkey_local_machine(), win::VIEW_64, local, roaming);
+    collect_uninstall_key(&mut ev, win::hkey_local_machine(), win::VIEW_32, local, roaming);
+
+    // 2. Cartelle dei programmi installati.
+    let mut program_roots: Vec<PathBuf> = Vec::new();
+    for var in ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"] {
+        if let Some(p) = env_path(var) {
+            if !program_roots.iter().any(|existing| existing == &p) {
+                add_dir_names(&mut ev, &p);
+                program_roots.push(p);
+            }
+        }
+    }
+    add_dir_names(&mut ev, &local.join("Programs"));
+
+    // 3. Collegamenti nel menu Start (utente e comune).
+    add_shortcuts(
+        &mut ev,
+        &roaming
+            .join("Microsoft")
+            .join("Windows")
+            .join("Start Menu")
+            .join("Programs"),
+        0,
+    );
+    if let Some(program_data) = env_path("ProgramData") {
+        add_shortcuts(
+            &mut ev,
+            &program_data
+                .join("Microsoft")
+                .join("Windows")
+                .join("Start Menu")
+                .join("Programs"),
+            0,
+        );
+    }
+
+    // 4. Pacchetti Appx/Store e WinGet.
+    if let Ok(rd) = fs::read_dir(local.join("Packages")) {
+        for entry in rd.flatten() {
+            if let Some(name) = entry.file_name().to_str() {
+                add_packages_prefix(&mut ev, name);
+            }
+        }
+    }
+    if let Ok(rd) = fs::read_dir(
+        local
+            .join("Microsoft")
+            .join("WinGet")
+            .join("Packages"),
+    ) {
+        for entry in rd.flatten() {
+            if let Some(name) = entry.file_name().to_str() {
+                add_packages_prefix(&mut ev, name);
+            }
+        }
+    }
+
+    // 5. Eseguibili nei percorsi PATH e nelle directory di comandi piu' comuni.
+    //    PATH puo' contenere molte copie di System32: deduplico e salto le
+    //    directory di Windows (solo tool di sistema, non app utente).
+    let windows_norm = env_path("SystemRoot")
+        .or_else(|| env_path("WINDIR"))
+        .map(|p| normalize_win_path(&p.to_string_lossy()));
+    let mut seen_path_dirs: HashSet<String> = HashSet::new();
+    if let Some(path_var) = env::var_os("PATH") {
+        for dir in env::split_paths(&path_var) {
+            let norm = normalize_win_path(&dir.to_string_lossy());
+            if norm.is_empty() || !seen_path_dirs.insert(norm.clone()) {
+                continue;
+            }
+            if let Some(win) = &windows_norm {
+                if norm == *win || norm.starts_with(&format!("{win}\\")) {
+                    continue;
+                }
+            }
+            add_tools_from_dir(&mut ev, &dir);
+        }
+    }
+    if let Some(profile) = env_path("USERPROFILE") {
+        for rel in [
+            [".local", "bin"],
+            [".cargo", "bin"],
+        ] {
+            add_tools_from_dir(&mut ev, &profile.join(rel[0]).join(rel[1]));
+        }
+    }
+    add_tools_from_dir(
+        &mut ev,
+        &local.join("Microsoft").join("WinGet").join("Links"),
+    );
+    add_tools_from_dir(&mut ev, &roaming.join("npm"));
+
+    // 6. Radici delle unita' fisse: nomi di progetto/cartelle di primo livello
+    //    (es. D:\Demo Game protegge DemoGame / DemoGameA7).
+    for root in win::fixed_drive_roots() {
+        let Ok(rd) = fs::read_dir(&root) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let Ok(meta) = fs::symlink_metadata(entry.path()) else {
+                continue;
+            };
+            if meta.is_dir() && !win::is_reparse(&meta) {
+                if let Some(name) = entry.file_name().to_str() {
+                    ev.add_name(name);
+                }
+            }
+        }
+    }
+
+    // 7. Processi in esecuzione: nomi e cartelle AppData che contengono l'exe.
+    let processes = win::running_process_paths()?;
+    for (name, path) in processes {
+        if let Some(stem) = Path::new(&name).file_stem().and_then(|s| s.to_str()) {
+            ev.add_name(stem);
+        }
+        mark_owned_path(&mut ev, &path.to_string_lossy(), local, roaming);
+    }
+
+    Some(ev)
+}
+
+#[derive(Default)]
+struct TreeStats {
+    bytes: u64,
+    files: u64,
+    latest: Option<SystemTime>,
+    save_hint: bool,
+    profile_hint: bool,
+    exports_hint: bool,
+    incomplete: bool,
+}
+
+fn update_latest(latest: &mut Option<SystemTime>, stamp: Option<SystemTime>) {
+    if let Some(t) = stamp {
+        *latest = Some(match *latest {
+            Some(cur) if cur >= t => cur,
+            _ => t,
+        });
+    }
+}
+
+fn scan_tree(path: &Path, depth: u32, st: &mut TreeStats) {
+    if depth > MAX_DEPTH {
+        st.incomplete = true;
+        return;
+    }
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) => {
+            if e.kind() != io::ErrorKind::NotFound {
+                st.incomplete = true;
+            }
+            return;
+        }
+    };
+    if win::is_reparse(&meta) {
+        return;
+    }
+    update_latest(&mut st.latest, meta.modified().ok());
+    update_latest(&mut st.latest, meta.created().ok());
+
+    let file_type = meta.file_type();
+    if file_type.is_file() {
+        st.files += 1;
+        st.bytes += meta.len();
+        if depth <= 7 {
+            if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
+                match name.to_ascii_lowercase().as_str() {
+                    "prefs.js" | "key4.db" | "logins.json" => st.profile_hint = true,
+                    _ => {}
+                }
+            }
+        }
+        return;
+    }
+    if !file_type.is_dir() {
+        return;
+    }
+    if (1..=7).contains(&depth) {
+        if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
+            match name.to_ascii_lowercase().as_str() {
+                "saves" | "saved" | "savedata" | "minecraftworlds" => st.save_hint = true,
+                "profiles" | "imapmail" => st.profile_hint = true,
+                "exports" => st.exports_hint = true,
+                _ => {}
+            }
+        }
+    }
+    match fs::read_dir(path) {
+        Ok(rd) => {
+            for entry in rd {
+                match entry {
+                    Ok(entry) => scan_tree(&entry.path(), depth + 1, st),
+                    Err(_) => st.incomplete = true,
+                }
+            }
+        }
+        Err(_) => st.incomplete = true,
+    }
+}
+
+fn inspect_candidate(
+    base: BaseKind,
+    name: &str,
+    path: &Path,
+    now: SystemTime,
+    idle_hours: u64,
+) -> Option<OrphanCandidate> {
+    inspect_candidate_at(base, name, path, now, idle_hours, None)
+}
+
+fn inspect_candidate_at(
+    base: BaseKind,
+    name: &str,
+    path: &Path,
+    now: SystemTime,
+    idle_hours: u64,
+    subpath: Option<&'static str>,
+) -> Option<OrphanCandidate> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !meta.is_dir() || win::is_reparse(&meta) {
+        return None;
+    }
+    let mut stats = TreeStats::default();
+    scan_tree(path, 0, &mut stats);
+    if stats.incomplete {
+        return None;
+    }
+    let latest = stats.latest?;
+    let age = now.duration_since(latest).unwrap_or(Duration::ZERO);
+    if age < Duration::from_secs(idle_hours.saturating_mul(3600)) {
+        return None;
+    }
+    let mut hints = Vec::new();
+    if stats.save_hint {
+        hints.push("salvataggi");
+    }
+    if stats.profile_hint {
+        hints.push("profilo");
+    }
+    if stats.exports_hint {
+        hints.push("esportazioni");
+    }
+    Some(OrphanCandidate {
+        base,
+        name: name.to_string(),
+        subpath,
+        path: path.to_path_buf(),
+        bytes: stats.bytes,
+        files: stats.files,
+        idle_days: age.as_secs() / 86_400,
+        hints,
+    })
+}
+
+fn extract_json_string(text: &str, key: &str) -> Option<String> {
+    let marker = format!("\"{key}\"");
+    let idx = text.find(&marker)?;
+    let rest = &text[idx + marker.len()..];
+    let after_colon = &rest[rest.find(':')? + 1..];
+    let quote_start = after_colon.find('"')?;
+    let after_quote = &after_colon[quote_start + 1..];
+    let quote_end = after_quote.find('"')?;
+    let value = after_quote[..quote_end].trim();
+    if value.is_empty() {
+        None
+    } else {
+        Some(value.to_string())
+    }
+}
+
+/// Nomi cartella dati (`dataDirectoryName`) delle versioni di Android Studio
+/// realmente installate, lette da `product-info.json` sotto Program Files.
+fn active_android_studio_data_dirs() -> Vec<String> {
+    let mut active: Vec<String> = Vec::new();
+    let mut roots: Vec<PathBuf> = Vec::new();
+    for var in ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"] {
+        if let Some(root) = env_path(var) {
+            if !roots.iter().any(|existing| existing == &root) {
+                roots.push(root);
+            }
+        }
+    }
+    for root in roots {
+        let android_dir = root.join("Android");
+        let Ok(rd) = fs::read_dir(&android_dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if !meta.is_dir() || win::is_reparse(&meta) {
+                continue;
+            }
+            let name_lower = entry.file_name().to_string_lossy().to_lowercase();
+            if !name_lower.starts_with("android studio") {
+                continue;
+            }
+            let Ok(info) = fs::read_to_string(path.join("product-info.json")) else {
+                continue;
+            };
+            if let Some(data_dir) = extract_json_string(&info, "dataDirectoryName") {
+                active.push(data_dir.to_lowercase());
+            }
+        }
+    }
+    active.sort();
+    active.dedup();
+    active
+}
+
+/// Analisi in sola lettura dei residui AppData. Non modifica nulla.
+pub fn scan_orphans(age_hours: u64, workers: usize) -> OrphanReport {
+    let mut report = OrphanReport::default();
+    let Some(local) = env_path("LOCALAPPDATA") else {
+        report
+            .notes
+            .push("LOCALAPPDATA non disponibile: revisione residui saltata".into());
+        return report;
+    };
+    let Some(roaming) = env_path("APPDATA") else {
+        report
+            .notes
+            .push("APPDATA non disponibile: revisione residui saltata".into());
+        return report;
+    };
+    for (label, dir) in [("LOCALAPPDATA", &local), ("APPDATA", &roaming)] {
+        match fs::symlink_metadata(dir) {
+            Ok(meta) if (meta.is_dir() || meta.is_file()) && !win::is_reparse(&meta) => {}
+            _ => {
+                report
+                    .notes
+                    .push(format!("{label} non valida: revisione residui saltata"));
+                return report;
+            }
+        }
+    }
+
+    let Some(evidence) = collect_evidence(&local, &roaming) else {
+        report.notes.push(
+            "Impossibile verificare i processi in esecuzione: revisione residui saltata per sicurezza"
+                .into(),
+        );
+        return report;
+    };
+    if !evidence.orphan_shims.is_empty() {
+        let mut seen = HashSet::new();
+        let names: Vec<String> = evidence
+            .orphan_shims
+            .iter()
+            .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .filter(|name| seen.insert(name.to_ascii_lowercase()))
+            .take(8)
+            .collect();
+        report.notes.push(format!(
+            "Shim di comandi orfani (target mancante, lasciati dove sono): {}",
+            names.join(", ")
+        ));
+    }
+
+    let now = SystemTime::now();
+    let idle_hours = age_hours.max(MIN_ORPHAN_IDLE_HOURS);
+
+    // Filtro economico prima di qualunque lettura ricorsiva.
+    let mut dirs_to_inspect: Vec<(BaseKind, String, PathBuf)> = Vec::new();
+    for (base, dir) in [(BaseKind::Roaming, &roaming), (BaseKind::Local, &local)] {
+        let rd = match fs::read_dir(dir) {
+            Ok(rd) => rd,
+            Err(_) => {
+                report.notes.push(format!(
+                    "Impossibile leggere {}: residui parziali",
+                    dir.display()
+                ));
+                continue;
+            }
+        };
+        for entry in rd.flatten() {
+            let Some(name) = entry.file_name().to_str().map(|s| s.to_string()) else {
+                continue;
+            };
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if !meta.is_dir() || win::is_reparse(&meta) {
+                continue;
+            }
+            if evidence.folder_is_protected(&name, Some(&path)) {
+                continue;
+            }
+            let lower = name.to_lowercase();
+            let owned = match base {
+                BaseKind::Roaming => &evidence.owned_roaming,
+                BaseKind::Local => &evidence.owned_local,
+            };
+            if owned.contains(&lower) {
+                continue;
+            }
+            dirs_to_inspect.push((base, name, path));
+        }
+    }
+
+    // Regola mirata Android Studio: le cartelle dati delle versioni NON
+    // installate sotto Local\Google e Roaming\Google sono residui di vecchie
+    // installazioni. La versione attiva (product-info.json) non viene mai
+    // inclusa; le altre richiedono comunque inattivita' >= 30 giorni.
+    let active_android = active_android_studio_data_dirs();
+    if !active_android.is_empty() {
+        for (base, dir) in [(BaseKind::Roaming, &roaming), (BaseKind::Local, &local)] {
+            let google_dir = dir.join("Google");
+            let Ok(rd) = fs::read_dir(&google_dir) else {
+                continue;
+            };
+            for entry in rd.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if !name.to_lowercase().starts_with("androidstudio") {
+                    continue;
+                }
+                if active_android.contains(&name.to_lowercase()) {
+                    continue;
+                }
+                let path = entry.path();
+                let Some(candidate) = inspect_candidate_at(
+                    base,
+                    &name,
+                    &path,
+                    now,
+                    idle_hours,
+                    Some("Google"),
+                ) else {
+                    continue;
+                };
+                report.candidates.push(candidate);
+            }
+        }
+    }
+
+    // Misurazione di dimensioni e date in parallelo sui candidati rimasti.
+    if !dirs_to_inspect.is_empty() {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let thread_count = workers.max(1).min(dirs_to_inspect.len());
+        let collected: std::sync::Mutex<Vec<OrphanCandidate>> =
+            std::sync::Mutex::new(Vec::new());
+        std::thread::scope(|scope| {
+            for _ in 0..thread_count {
+                scope.spawn(|| {
+                    let mut local = Vec::new();
+                    loop {
+                        let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if idx >= dirs_to_inspect.len() {
+                            break;
+                        }
+                        let (base, name, path) = &dirs_to_inspect[idx];
+                        if let Some(candidate) =
+                            inspect_candidate(*base, name, path, now, idle_hours)
+                        {
+                            local.push(candidate);
+                        }
+                    }
+                    collected
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .extend(local);
+                });
+            }
+        });
+        report
+            .candidates
+            .extend(collected.into_inner().unwrap_or_else(|e| e.into_inner()));
+    }
+
+    report.candidates.sort_by(|a, b| {
+        b.bytes
+            .cmp(&a.bytes)
+            .then_with(|| a.display_path().cmp(&b.display_path()))
+    });
+    report.questionable = collect_questionable(&local, &roaming, &evidence, now, idle_hours);
+    report
+}
+
+/// Voci "in forse": produttori noti senza app registrate, nomi generici,
+/// tooling di sviluppo pesante e backup `*_bak` di pacchetti Store.
+/// Non vengono mai spostate automaticamente.
+fn collect_questionable(
+    local: &Path,
+    roaming: &Path,
+    evidence: &Evidence,
+    now: SystemTime,
+    idle_hours: u64,
+) -> Vec<QuestionableItem> {
+    let mut items: Vec<QuestionableItem> = Vec::new();
+    let q_idle = idle_hours.max(QUESTIONABLE_IDLE_HOURS);
+
+    for (base, dir) in [(BaseKind::Roaming, roaming), (BaseKind::Local, local)] {
+        let Ok(rd) = fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let Some(name) = entry.file_name().to_str().map(|s| s.to_string()) else {
+                continue;
+            };
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if !meta.is_dir() || win::is_reparse(&meta) {
+                continue;
+            }
+            let lower = name.to_lowercase();
+            let owned = match base {
+                BaseKind::Roaming => &evidence.owned_roaming,
+                BaseKind::Local => &evidence.owned_local,
+            };
+            if owned.contains(&lower) {
+                continue;
+            }
+
+            if GENERIC_APP_NAMES.contains(&lower.as_str()) {
+                // Local\electron e' la cache di download degli sviluppatori,
+                // gestita dalla categoria devcache: non e' un profilo app.
+                if base == BaseKind::Local && lower == "electron" {
+                    continue;
+                }
+                let reason = match lower.as_str() {
+                    "client" => {
+                        "nome generico 'Client': profilo di app Electron/Chromium non identificata; possibile residuo di un'app rimossa oppure dato di un'app portatile ancora usata."
+                    }
+                    "desktop" => {
+                        "nome generico 'desktop': profilo Electron non associabile con certezza a un'app; possibile residuo di app disinstallata o dato di app portatile."
+                    }
+                    _ => {
+                        "profilo Electron generico: nessuna app associata univoca; possibile residuo di un'app di test o rimossa."
+                    }
+                };
+                if let Some(candidate) =
+                    inspect_candidate_at(base, &name, &path, now, q_idle, None)
+                {
+                    items.push(QuestionableItem { candidate, reason });
+                }
+                continue;
+            }
+
+            // Produttori noti "ambigui": in forse solo se nessuna app di quel
+            // produttore risulta registrata (registro/Appx/WinGet).
+            let (tokens, _) = tokenize(&name);
+            let vendor_tokens: Vec<&str> = tokens
+                .iter()
+                .filter(|token| AMBIGUOUS_VENDOR_TOKENS.contains(&token.as_str()))
+                .map(|s| s.as_str())
+                .collect();
+            if vendor_tokens.is_empty() {
+                continue;
+            }
+            if evidence
+                .registered_names
+                .iter()
+                .any(|registered| vendor_tokens.iter().any(|t| registered.tokens.contains(*t)))
+            {
+                continue;
+            }
+            let reason = if vendor_tokens.contains(&"adobe") {
+                "cartella di produttore noto (Adobe) ma nessuna app Adobe risulta registrata: probabile residuo di Creative Cloud/installer; potrebbe servire a un'app portatile o Store non rilevata."
+            } else {
+                "cartella di produttore noto (Mozilla) ma nessun Firefox/Thunderbird risulta registrato: possibile profilo residuo; potrebbe servire a un'app portatile."
+            };
+            if let Some(candidate) = inspect_candidate_at(base, &name, &path, now, q_idle, None) {
+                items.push(QuestionableItem { candidate, reason });
+            }
+        }
+    }
+
+    // Tooling pesante di Visual Studio: non e' un residuo di app disinstallata,
+    // ma se non usi Azure Functions puo' essere conveniente sacrificarlo.
+    let azure = local.join("AzureFunctionsTools");
+    if let Some(candidate) = inspect_candidate_at(
+        BaseKind::Local,
+        "AzureFunctionsTools",
+        &azure,
+        now,
+        q_idle,
+        None,
+    ) {
+        items.push(QuestionableItem {
+            candidate,
+            reason: "tooling Azure Functions di Visual Studio (non e' un residuo di app disinstallata): se usi quel workload verra' riscaricato; se non lo usi libera spazio.",
+        });
+    }
+
+    // Backup di pacchetti Store: cartelle `*_bak` dentro Local\Packages.
+    let packages = local.join("Packages");
+    if let Ok(rd) = fs::read_dir(&packages) {
+        for entry in rd.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !name.to_lowercase().ends_with("_bak") {
+                continue;
+            }
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if !meta.is_dir() || win::is_reparse(&meta) {
+                continue;
+            }
+            if let Some(candidate) = inspect_candidate_at(
+                BaseKind::Local,
+                &name,
+                &path,
+                now,
+                idle_hours,
+                Some("Packages"),
+            ) {
+                items.push(QuestionableItem {
+                    candidate,
+                    reason: "cartella _bak di pacchetto Store: backup/residuo di un pacchetto non piu' attivo (es. Minecraft Bedrock); nessun pacchetto installato usa questo nome.",
+                });
+            }
+        }
+    }
+
+    items.sort_by(|a, b| {
+        b.candidate
+            .bytes
+            .cmp(&a.candidate.bytes)
+            .then_with(|| a.candidate.display_path().cmp(&b.candidate.display_path()))
+    });
+    items
+}
+
+// ---------------------------------------------------------------------------
+// Quarantena reversibile
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+pub struct QuarantineItem {
+    pub batch: String,
+    pub rel_dir: String,
+    pub kind: String,
+    pub source: PathBuf,
+    pub bytes: u64,
+    pub files: u64,
+}
+
+impl QuarantineItem {
+    pub fn original_label(&self) -> String {
+        let leaf = self
+            .source
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "?".to_string());
+        if self.kind.is_empty() {
+            self.source.display().to_string()
+        } else {
+            format!("{}\\{}", self.kind, leaf)
+        }
+    }
+
+    pub fn batch_label(&self) -> String {
+        self.batch
+            .strip_prefix("batch-")
+            .unwrap_or(&self.batch)
+            .to_string()
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct QuarantineMoveResult {
+    pub batch: String,
+    pub batch_dir: PathBuf,
+    pub moved: Vec<String>,
+    pub failed: Vec<(String, String)>,
+    pub moved_bytes: u64,
+    pub moved_files: u64,
+}
+
+/// Elemento esterno (file o cartella, es. sessione CLI AI) da spostare in
+/// quarantena con la stessa gestione manifest/ripristino dei residui AppData.
+#[derive(Clone, Debug)]
+pub struct ExternalQuarantineItem {
+    pub source: PathBuf,
+    pub display: String,
+    pub kind: String,
+    pub bytes: u64,
+    pub files: u64,
+}
+
+struct MoveSpec {
+    source: PathBuf,
+    label: String,
+    kind: String,
+    rel_kind: String,
+    bytes: u64,
+    files: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct QuarantineActionResult {
+    pub done: Vec<String>,
+    pub failed: Vec<(String, String)>,
+    pub bytes: u64,
+    pub files: u64,
+}
+
+#[derive(Clone, Debug)]
+struct ManifestEntry {
+    rel_dir: String,
+    kind: String,
+    source: PathBuf,
+    bytes: u64,
+    files: u64,
+}
+
+const MANIFEST_NAME: &str = "manifest.tsv";
+
+pub fn quarantine_root() -> Option<PathBuf> {
+    env_path("LOCALAPPDATA").map(|local| local.join("SlimClean").join("Quarantena"))
+}
+
+fn escape_field(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn unescape_field(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        match chars.next() {
+            Some('t') => out.push('\t'),
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('\\') => out.push('\\'),
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
+fn sanitize_component(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch.is_control() || matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') {
+            out.push('_');
+        } else {
+            out.push(ch);
+        }
+    }
+    let trimmed = out.trim_end_matches([' ', '.']).to_string();
+    if trimmed.is_empty() {
+        return "cartella".to_string();
+    }
+    trimmed.chars().take(80).collect()
+}
+
+fn safe_rel_dir(rel_dir: &str) -> bool {
+    if rel_dir.is_empty() || rel_dir == "." || rel_dir == ".." {
+        return false;
+    }
+    let mut components = Path::new(rel_dir).components();
+    matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none()
+}
+
+fn safe_batch_name(batch: &str) -> bool {
+    batch.starts_with("batch-") && safe_rel_dir(batch)
+}
+
+fn write_manifest(batch_dir: &Path, entries: &[ManifestEntry]) -> io::Result<()> {
+    let mut text = String::new();
+    for entry in entries {
+        text.push_str(&escape_field(&entry.rel_dir));
+        text.push('\t');
+        text.push_str(&escape_field(&entry.kind));
+        text.push('\t');
+        text.push_str(&escape_field(&entry.source.to_string_lossy()));
+        text.push('\t');
+        text.push_str(&entry.bytes.to_string());
+        text.push('\t');
+        text.push_str(&entry.files.to_string());
+        text.push('\n');
+    }
+    fs::write(batch_dir.join(MANIFEST_NAME), text)
+}
+
+fn read_manifest(batch_dir: &Path) -> io::Result<Vec<ManifestEntry>> {
+    let text = fs::read_to_string(batch_dir.join(MANIFEST_NAME))?;
+    let mut entries = Vec::new();
+    for line in text.lines() {
+        if line.is_empty() {
+            continue;
+        }
+        let fields: Vec<&str> = line.split('\t').collect();
+        if fields.len() != 5 {
+            continue;
+        }
+        let rel_dir = unescape_field(fields[0]);
+        let kind = unescape_field(fields[1]);
+        let source = PathBuf::from(unescape_field(fields[2]));
+        if !safe_rel_dir(&rel_dir) {
+            continue;
+        }
+        let Ok(bytes) = fields[3].parse::<u64>() else {
+            continue;
+        };
+        let Ok(files) = fields[4].parse::<u64>() else {
+            continue;
+        };
+        entries.push(ManifestEntry {
+            rel_dir,
+            kind,
+            source,
+            bytes,
+            files,
+        });
+    }
+    Ok(entries)
+}
+
+fn unique_batch_dir(root: &Path, stamp: &str) -> PathBuf {
+    let base = root.join(format!("batch-{stamp}"));
+    if !base.exists() {
+        return base;
+    }
+    for n in 2..10_000u32 {
+        let candidate = root.join(format!("batch-{stamp}-{n}"));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    let fallback = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    root.join(format!("batch-{stamp}-{fallback}"))
+}
+
+fn quarantine_into(
+    root: &Path,
+    items: &[OrphanCandidate],
+    stamp: &str,
+) -> QuarantineMoveResult {
+    let specs: Vec<MoveSpec> = items
+        .iter()
+        .map(|item| MoveSpec {
+            source: item.path.clone(),
+            label: item.display_path(),
+            kind: item.manifest_kind(),
+            rel_kind: item.base.label().to_string(),
+            bytes: item.bytes,
+            files: item.files,
+        })
+        .collect();
+    quarantine_specs_into(root, &specs, stamp)
+}
+
+fn quarantine_specs_into(
+    root: &Path,
+    specs: &[MoveSpec],
+    stamp: &str,
+) -> QuarantineMoveResult {
+    let mut result = QuarantineMoveResult::default();
+    if specs.is_empty() {
+        return result;
+    }
+    if let Err(e) = fs::create_dir_all(root) {
+        result
+            .failed
+            .push(("quarantena".into(), format!("creazione cartella non riuscita: {e}")));
+        return result;
+    }
+    let batch_dir = unique_batch_dir(root, stamp);
+    if let Err(e) = fs::create_dir(&batch_dir) {
+        result
+            .failed
+            .push(("quarantena".into(), format!("creazione lotto non riuscita: {e}")));
+        return result;
+    }
+
+    let mut entries: Vec<ManifestEntry> = Vec::new();
+    for (idx, item) in specs.iter().enumerate() {
+        let label = item.label.clone();
+        let meta = match fs::symlink_metadata(&item.source) {
+            Ok(meta) => meta,
+            Err(_) => {
+                result
+                    .failed
+                    .push((label, "elemento non piu' presente".to_string()));
+                continue;
+            }
+        };
+        if !(meta.is_dir() || meta.is_file()) || win::is_reparse(&meta) {
+            result
+                .failed
+                .push((label, "non e' piu' un file/cartella normale".to_string()));
+            continue;
+        }
+        let name = item
+            .source
+            .file_name()
+            .map(|n| sanitize_component(&n.to_string_lossy()))
+            .unwrap_or_else(|| "elemento".to_string());
+        let rel_kind = sanitize_component(&item.rel_kind);
+        let rel_name = if rel_kind.is_empty() {
+            format!("{:02}_{}", idx + 1, name)
+        } else {
+            format!("{:02}_{}_{}", idx + 1, rel_kind, name)
+        };
+        let dest = unique_dest_in(&batch_dir, &rel_name);
+        let rel_dir = dest
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or(rel_name);
+        match fs::rename(&item.source, &dest) {
+            Ok(()) => {
+                entries.push(ManifestEntry {
+                    rel_dir,
+                    kind: item.kind.clone(),
+                    source: item.source.clone(),
+                    bytes: item.bytes,
+                    files: item.files,
+                });
+                result.moved.push(label);
+                result.moved_bytes += item.bytes;
+                result.moved_files += item.files;
+            }
+            Err(e) => result.failed.push((
+                label,
+                format!("spostamento non riuscito (in uso?): {e}"),
+            )),
+        }
+    }
+
+    if entries.is_empty() {
+        let _ = fs::remove_dir(&batch_dir);
+        return result;
+    }
+    if let Err(e) = write_manifest(&batch_dir, &entries) {
+        // Rollback: senza manifest la quarantena non sarebbe ripristinabile.
+        for entry in &entries {
+            let _ = fs::rename(batch_dir.join(&entry.rel_dir), &entry.source);
+        }
+        let _ = fs::remove_file(batch_dir.join(MANIFEST_NAME));
+        let _ = fs::remove_dir(&batch_dir);
+        result.moved.clear();
+        result.moved_bytes = 0;
+        result.moved_files = 0;
+        result.failed.push((
+            "manifest".into(),
+            format!("scrittura manifest non riuscita: {e}; spostamenti annullati"),
+        ));
+        return result;
+    }
+    result.batch = batch_dir
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    result.batch_dir = batch_dir;
+    result
+}
+
+fn unique_dest_in(batch_dir: &Path, base_name: &str) -> PathBuf {
+    let first = batch_dir.join(base_name);
+    if !first.exists() {
+        return first;
+    }
+    for n in 2..10_000u32 {
+        let candidate = batch_dir.join(format!("{base_name}_{n}"));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    batch_dir.join(format!(
+        "{base_name}_{}",
+        SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ))
+}
+
+pub fn quarantine_items(items: &[OrphanCandidate]) -> QuarantineMoveResult {
+    let Some(root) = quarantine_root() else {
+        let mut result = QuarantineMoveResult::default();
+        result
+            .failed
+            .push(("quarantena".into(), "LOCALAPPDATA non disponibile".into()));
+        return result;
+    };
+    let stamp = win::local_timestamp_compact();
+    quarantine_into(&root, items, &stamp)
+}
+
+/// Quarantena per file/cartelle esterne (es. sessioni CLI AI), stesso manifest.
+pub fn quarantine_external(items: &[ExternalQuarantineItem]) -> QuarantineMoveResult {
+    let Some(root) = quarantine_root() else {
+        let mut result = QuarantineMoveResult::default();
+        result
+            .failed
+            .push(("quarantena".into(), "LOCALAPPDATA non disponibile".into()));
+        return result;
+    };
+    let specs: Vec<MoveSpec> = items
+        .iter()
+        .map(|item| MoveSpec {
+            source: item.source.clone(),
+            label: item.display.clone(),
+            kind: item.kind.clone(),
+            rel_kind: item.kind.clone(),
+            bytes: item.bytes,
+            files: item.files,
+        })
+        .collect();
+    let stamp = win::local_timestamp_compact();
+    quarantine_specs_into(&root, &specs, &stamp)
+}
+
+fn list_quarantine_in(root: &Path) -> Vec<QuarantineItem> {
+    let mut items = Vec::new();
+    let Ok(rd) = fs::read_dir(root) else {
+        return items;
+    };
+    for entry in rd.flatten() {
+        let batch = entry.file_name().to_string_lossy().into_owned();
+        if !safe_batch_name(&batch) {
+            continue;
+        }
+        let batch_dir = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&batch_dir) else {
+            continue;
+        };
+        if !meta.is_dir() || win::is_reparse(&meta) {
+            continue;
+        }
+        let Ok(entries) = read_manifest(&batch_dir) else {
+            continue;
+        };
+        for entry in entries {
+            let item_path = batch_dir.join(&entry.rel_dir);
+            let Ok(item_meta) = fs::symlink_metadata(&item_path) else {
+                continue;
+            };
+            if !(item_meta.is_dir() || item_meta.is_file()) || win::is_reparse(&item_meta) {
+                continue;
+            }
+            items.push(QuarantineItem {
+                batch: batch.clone(),
+                rel_dir: entry.rel_dir,
+                kind: entry.kind,
+                source: entry.source,
+                bytes: entry.bytes,
+                files: entry.files,
+            });
+        }
+    }
+    items.sort_by(|a, b| {
+        b.batch
+            .cmp(&a.batch)
+            .then_with(|| a.original_label().cmp(&b.original_label()))
+    });
+    items
+}
+
+pub fn list_quarantine() -> Vec<QuarantineItem> {
+    quarantine_root()
+        .map(|root| list_quarantine_in(&root))
+        .unwrap_or_default()
+}
+
+fn rewrite_batch_manifest(root: &Path, batch: &str) {
+    if !safe_batch_name(batch) {
+        return;
+    }
+    let batch_dir = root.join(batch);
+    let Ok(entries) = read_manifest(&batch_dir) else {
+        return;
+    };
+    let remaining: Vec<ManifestEntry> = entries
+        .into_iter()
+        .filter(|entry| batch_dir.join(&entry.rel_dir).exists())
+        .collect();
+    if remaining.is_empty() {
+        let _ = fs::remove_file(batch_dir.join(MANIFEST_NAME));
+        let _ = fs::remove_dir(&batch_dir);
+    } else {
+        let _ = write_manifest(&batch_dir, &remaining);
+    }
+}
+
+fn restore_items_in(root: &Path, items: &[QuarantineItem]) -> QuarantineActionResult {
+    let mut result = QuarantineActionResult::default();
+    let mut affected: HashSet<String> = HashSet::new();
+    for item in items {
+        let label = item.original_label();
+        if !safe_batch_name(&item.batch) || !safe_rel_dir(&item.rel_dir) {
+            result
+                .failed
+                .push((label, "riferimento quarantena non valido".into()));
+            continue;
+        }
+        let item_path = root.join(&item.batch).join(&item.rel_dir);
+        match fs::symlink_metadata(&item_path) {
+            Ok(meta) if (meta.is_dir() || meta.is_file()) && !win::is_reparse(&meta) => {}
+            _ => {
+                result
+                    .failed
+                    .push((label, "elemento non trovato in quarantena".into()));
+                continue;
+            }
+        }
+        if !item.source.is_absolute() {
+            result
+                .failed
+                .push((label, "percorso originale non valido".into()));
+            continue;
+        }
+        if item.source.exists() {
+            result.failed.push((
+                label,
+                format!("la destinazione esiste gia': {}", item.source.display()),
+            ));
+            continue;
+        }
+        if let Some(parent) = item.source.parent() {
+            if let Err(e) = fs::create_dir_all(parent) {
+                result.failed.push((
+                    label,
+                    format!("impossibile ricreare la cartella originale: {e}"),
+                ));
+                continue;
+            }
+        }
+        match fs::rename(&item_path, &item.source) {
+            Ok(()) => {
+                result.done.push(label);
+                result.bytes += item.bytes;
+                result.files += item.files;
+                affected.insert(item.batch.clone());
+            }
+            Err(e) => result
+                .failed
+                .push((label, format!("ripristino non riuscito: {e}"))),
+        }
+    }
+    for batch in affected {
+        rewrite_batch_manifest(root, &batch);
+    }
+    result
+}
+
+pub fn restore_items(items: &[QuarantineItem]) -> QuarantineActionResult {
+    let Some(root) = quarantine_root() else {
+        let mut result = QuarantineActionResult::default();
+        result
+            .failed
+            .push(("quarantena".into(), "LOCALAPPDATA non disponibile".into()));
+        return result;
+    };
+    restore_items_in(&root, items)
+}
+
+#[derive(Default)]
+struct PurgeStats {
+    bytes: u64,
+    files: u64,
+    dirs: u64,
+}
+
+fn purge_tree(path: &Path, st: &mut PurgeStats) -> bool {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) => return e.kind() == io::ErrorKind::NotFound,
+    };
+    if win::is_reparse(&meta) {
+        return false;
+    }
+    let file_type = meta.file_type();
+    if file_type.is_file() {
+        if meta.file_attributes() & win::FILE_ATTRIBUTE_READONLY != 0 {
+            win::clear_readonly(path);
+        }
+        return match win::delete_file_safe(path) {
+            win::DeleteOutcome::Deleted => {
+                st.files += 1;
+                st.bytes += meta.len();
+                true
+            }
+            win::DeleteOutcome::Missing => true,
+            _ => false,
+        };
+    }
+    if file_type.is_dir() {
+        let Ok(rd) = fs::read_dir(path) else {
+            return false;
+        };
+        let mut all_gone = true;
+        for entry in rd {
+            match entry {
+                Ok(entry) => {
+                    if !purge_tree(&entry.path(), st) {
+                        all_gone = false;
+                    }
+                }
+                Err(_) => all_gone = false,
+            }
+        }
+        if !all_gone {
+            return false;
+        }
+        match fs::remove_dir(path) {
+            Ok(()) => {
+                st.dirs += 1;
+                true
+            }
+            Err(e) => e.kind() == io::ErrorKind::NotFound,
+        }
+    } else {
+        false
+    }
+}
+
+fn purge_items_in(root: &Path, items: &[QuarantineItem]) -> QuarantineActionResult {
+    let mut result = QuarantineActionResult::default();
+    let mut affected: HashSet<String> = HashSet::new();
+    for item in items {
+        let label = item.original_label();
+        if !safe_batch_name(&item.batch) || !safe_rel_dir(&item.rel_dir) {
+            result
+                .failed
+                .push((label, "riferimento quarantena non valido".into()));
+            continue;
+        }
+        let item_path = root.join(&item.batch).join(&item.rel_dir);
+        match fs::symlink_metadata(&item_path) {
+            Ok(meta) if (meta.is_dir() || meta.is_file()) && !win::is_reparse(&meta) => {}
+            _ => {
+                result
+                    .failed
+                    .push((label, "elemento non trovato in quarantena".into()));
+                continue;
+            }
+        }
+        let mut stats = PurgeStats::default();
+        let gone = purge_tree(&item_path, &mut stats);
+        result.bytes += stats.bytes;
+        result.files += stats.files;
+        if gone && !item_path.exists() {
+            result.done.push(label);
+            affected.insert(item.batch.clone());
+        } else {
+            result.failed.push((
+                label,
+                "non eliminato completamente (file in uso o non accessibili)".into(),
+            ));
+        }
+    }
+    for batch in affected {
+        rewrite_batch_manifest(root, &batch);
+    }
+    result
+}
+
+pub fn purge_items(items: &[QuarantineItem]) -> QuarantineActionResult {
+    let Some(root) = quarantine_root() else {
+        let mut result = QuarantineActionResult::default();
+        result
+            .failed
+            .push(("quarantena".into(), "LOCALAPPDATA non disponibile".into()));
+        return result;
+    };
+    purge_items_in(&root, items)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn fixture(name: &str) -> PathBuf {
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = env::temp_dir().join(format!(
+            "slimclean-orph-{}-{}-{}",
+            name,
+            std::process::id(),
+            n
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn evidence_with(names: &[&str], tools: &[&str]) -> Evidence {
+        let mut ev = Evidence::new();
+        for name in names {
+            ev.add_name(name);
+        }
+        for tool in tools {
+            ev.add_tool_stem(tool, &PathBuf::from(format!("C:\\Strumenti\\bin\\{tool}.exe")));
+        }
+        ev
+    }
+
+    #[test]
+    fn matching_protects_installed_apps_but_not_uninstalled_ones() {
+        let ev = evidence_with(
+            &["Minecraft Launcher", "Visual Studio Code (User)", "Demo Game"],
+            &["uv", "npm"],
+        );
+        assert!(ev.folder_is_protected(".minecraft", None));
+        assert!(ev.folder_is_protected("Code", None));
+        // "Minecraft Bedrock" richiede entrambi i token nello stesso nome: il
+        // solo launcher Java non deve proteggere la versione Bedrock.
+        assert!(!ev.folder_is_protected("Minecraft Bedrock", None));
+        assert!(!ev.folder_is_protected("Aseprite", None));
+        assert!(!ev.folder_is_protected("osu", None));
+        // Progetto su unita' fissa: protegge anche le varianti con suffisso.
+        assert!(ev.folder_is_protected("DemoGame", None));
+        assert!(ev.folder_is_protected("DemoGameA7", None));
+        // Tool da PATH.
+        assert!(ev.folder_is_protected("uv", None));
+        assert!(ev.folder_is_protected("npm", None));
+        // Produttori, sistema e nomi generici.
+        assert!(ev.folder_is_protected("Microsoft", None));
+        assert!(ev.folder_is_protected("Google", None));
+        assert!(ev.folder_is_protected("NVIDIA Corporation", None));
+        assert!(ev.folder_is_protected("Client", None));
+        assert!(ev.folder_is_protected("desktop", None));
+        assert!(ev.folder_is_protected("Electron", None));
+        assert!(ev.folder_is_protected("obsidian-updater", None));
+    }
+
+    #[test]
+    fn evidence_without_launcher_does_not_protect_minecraft() {
+        let ev = evidence_with(&["Visual Studio Code (User)", "Telegram Desktop"], &[]);
+        assert!(!ev.folder_is_protected(".minecraft", None));
+        assert!(ev.folder_is_protected("Telegram Desktop", None));
+        assert!(ev.folder_is_protected("Code", None));
+    }
+
+    #[test]
+    fn self_referencing_path_tools_do_not_protect_a_leftover_folder() {
+        // Caso reale: Local\Unity\bin\unity.exe e' nel PATH, ma vive dentro la
+        // stessa cartella candidata; non e' prova di Unity installato.
+        let candidate = Path::new(r"C:\Users\Test\AppData\Local\Unity");
+        let mut ev = Evidence::new();
+        ev.add_tool_stem(
+            "unity",
+            Path::new(r"C:\Users\Test\AppData\Local\Unity\bin\unity.exe"),
+        );
+        assert!(!ev.folder_is_protected("Unity", Some(candidate)));
+        assert!(ev.folder_is_protected("Unity", None));
+
+        // Un tool esterno con lo stesso nome invece protegge.
+        ev.add_tool_stem("unity", Path::new(r"C:\Program Files\Unity\Hub\unity.exe"));
+        assert!(ev.folder_is_protected("Unity", Some(candidate)));
+    }
+
+    #[test]
+    fn broken_cmd_shims_are_orphans_and_do_not_protect() {
+        let base = fixture("shims");
+        let npm_dir = base.join("npm");
+        fs::create_dir_all(&npm_dir).unwrap();
+        let good_target = base.join("good-tool.js");
+        fs::write(&good_target, b"// ok").unwrap();
+        fs::write(
+            npm_dir.join("vecchio-tool.cmd"),
+            "@echo off\r\nnode \"M:\\Progetto Cancellato\\bin\\cli.js\" %*\r\n",
+        )
+        .unwrap();
+        fs::write(
+            npm_dir.join("live.cmd"),
+            format!("@echo off\r\nnode \"{}\" %*\r\n", good_target.display()),
+        )
+        .unwrap();
+        let mut ev = Evidence::new();
+        add_tools_from_dir(&mut ev, &npm_dir);
+
+        assert!(ev.tools.contains_key("live"));
+        assert!(!ev.tools.contains_key("vecchio-tool"));
+        assert_eq!(ev.orphan_shims.len(), 1);
+        assert_eq!(
+            ev.orphan_shims[0].file_name().and_then(|n| n.to_str()),
+            Some("vecchio-tool.cmd")
+        );
+        assert!(!ev.folder_is_protected("vecchio-tool", None));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn idle_days_are_counted_and_user_data_is_flagged() {
+        let base = fixture("candidate");
+        let app = base.join(".minecraft");
+        fs::create_dir_all(app.join("saves").join("world1")).unwrap();
+        fs::write(app.join("saves").join("world1").join("level.dat"), b"x").unwrap();
+        fs::write(app.join("launcher_log.txt"), vec![b'l'; 128]).unwrap();
+
+        let future = SystemTime::now() + Duration::from_secs(50 * 86_400);
+        let candidate =
+            inspect_candidate(BaseKind::Roaming, ".minecraft", &app, future, MIN_ORPHAN_IDLE_HOURS)
+                .expect("candidato atteso");
+        assert_eq!(candidate.bytes, 129);
+        assert_eq!(candidate.files, 2);
+        assert!(candidate.hints.contains(&"salvataggi"));
+        assert!(candidate.idle_days >= 50);
+
+        // Con orologio reale i file sono recenti: nessun candidato.
+        assert!(inspect_candidate(
+            BaseKind::Roaming,
+            ".minecraft",
+            &app,
+            SystemTime::now(),
+            MIN_ORPHAN_IDLE_HOURS
+        )
+        .is_none());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn quarantine_move_list_restore_and_purge_roundtrip() {
+        let base = fixture("quarantine");
+        let local = base.join("Local");
+        let roaming = base.join("Roaming");
+        fs::create_dir_all(&local).unwrap();
+        fs::create_dir_all(&roaming).unwrap();
+        let source = roaming.join(".minecraft");
+        fs::create_dir_all(source.join("saves")).unwrap();
+        fs::write(source.join("saves").join("level.dat"), vec![b'x'; 300]).unwrap();
+        let readonly = source.join("readonly.txt");
+        fs::write(&readonly, vec![b'y'; 200]).unwrap();
+        let mut perms = fs::metadata(&readonly).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&readonly, perms).unwrap();
+
+        let cand = OrphanCandidate {
+            base: BaseKind::Roaming,
+            name: ".minecraft".into(),
+            subpath: None,
+            path: source.clone(),
+            bytes: 500,
+            files: 2,
+            idle_days: 50,
+            hints: vec!["salvataggi"],
+        };
+        let qroot = local.join("SlimClean").join("Quarantena");
+
+        // 1. Spostamento in quarantena.
+        let moved = quarantine_into(&qroot, std::slice::from_ref(&cand), "20261215-120000");
+        assert!(moved.failed.is_empty(), "errori: {:?}", moved.failed);
+        assert_eq!(moved.moved.len(), 1);
+        assert_eq!(moved.batch, "batch-20261215-120000");
+        assert!(!source.exists());
+        let items = list_quarantine_in(&qroot);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].source, source);
+        assert_eq!(items[0].bytes, 500);
+        assert_eq!(items[0].original_label(), "Roaming\\.minecraft");
+
+        // 2. Ripristino nella posizione originale, contenuto intatto.
+        let restored = restore_items_in(&qroot, &items);
+        assert!(restored.failed.is_empty(), "errori: {:?}", restored.failed);
+        assert_eq!(restored.done.len(), 1);
+        assert_eq!(fs::read(source.join("saves").join("level.dat")).unwrap(), vec![b'x'; 300]);
+        assert!(readonly.exists());
+        assert!(list_quarantine_in(&qroot).is_empty());
+
+        // 3. Nuovo spostamento e cancellazione definitiva (anche del readonly).
+        let moved = quarantine_into(&qroot, std::slice::from_ref(&cand), "20261215-120500");
+        assert!(moved.failed.is_empty());
+        let items = list_quarantine_in(&qroot);
+        assert_eq!(items.len(), 1);
+        let purged = purge_items_in(&qroot, &items);
+        assert!(purged.failed.is_empty(), "errori: {:?}", purged.failed);
+        assert_eq!(purged.done.len(), 1);
+        assert_eq!(purged.files, 2);
+        assert_eq!(purged.bytes, 500);
+        assert!(!source.exists());
+        assert!(list_quarantine_in(&qroot).is_empty());
+        assert!(!qroot.join("batch-20261215-120500").exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn restore_refuses_to_overwrite_existing_folder() {
+        let base = fixture("restore-conflict");
+        let qroot = base.join("q");
+        let source = base.join("Roaming").join("App");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("dato.txt"), b"vecchio").unwrap();
+        let cand = OrphanCandidate {
+            base: BaseKind::Roaming,
+            name: "App".into(),
+            subpath: None,
+            path: source.clone(),
+            bytes: 7,
+            files: 1,
+            idle_days: 40,
+            hints: Vec::new(),
+        };
+        let moved = quarantine_into(&qroot, &[cand], "20261215-130000");
+        assert!(moved.failed.is_empty());
+        // L'app viene reinstallata: la cartella originale ricompare.
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("nuovo.txt"), b"nuovo").unwrap();
+        let items = list_quarantine_in(&qroot);
+        let restored = restore_items_in(&qroot, &items);
+        assert_eq!(restored.done.len(), 0);
+        assert_eq!(restored.failed.len(), 1);
+        assert!(source.join("nuovo.txt").exists());
+        assert_eq!(list_quarantine_in(&qroot).len(), 1);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn user_exclusions_file_protects_custom_folders() {
+        let parsed = parse_user_exclusions("\u{feff}# commento\n\n  CustomApp  \nOtherBuild\n");
+        assert!(parsed.contains("customapp"));
+        assert!(parsed.contains("otherbuild"));
+        assert_eq!(parsed.len(), 2);
+
+        let mut ev = Evidence::new();
+        ev.user_skip = parsed;
+        assert!(ev.folder_is_protected("CustomApp", None));
+        assert!(ev.folder_is_protected("otherbuild", None));
+        assert!(!ev.folder_is_protected("UnlistedApp", None));
+    }
+}

@@ -1,0 +1,170 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 280" width="960" height="280" role="img" aria-label="SlimClean — pulitore Windows minimale scritto in Rust">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0b1117"/>
+      <stop offset="55%" stop-color="#0f1722"/>
+      <stop offset="100%" stop-color="#0a1017"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="55%" stop-color="#22d3ee"/>
+      <stop offset="100%" stop-color="#34d399"/>
+    </linearGradient>
+    <linearGradient id="scanSweep" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0"/>
+      <stop offset="50%" stop-color="#38bdf8" stop-opacity="0.18"/>
+      <stop offset="100%" stop-color="#38bdf8" stop-opacity="0"/>
+    </linearGradient>
+    <pattern id="grid" width="32" height="32" patternUnits="userSpaceOnUse">
+      <path d="M 32 0 L 0 0 0 32" fill="none" stroke="#1e293b" stroke-width="0.7" opacity="0.55"/>
+    </pattern>
+    <clipPath id="termClip">
+      <rect x="546" y="46" width="372" height="188" rx="12"/>
+    </clipPath>
+    <clipPath id="barClip1">
+      <rect x="690" y="94" width="152" height="10" rx="5"/>
+    </clipPath>
+    <clipPath id="barClip2">
+      <rect x="690" y="124" width="152" height="10" rx="5"/>
+    </clipPath>
+    <clipPath id="barClip3">
+      <rect x="690" y="154" width="152" height="10" rx="5"/>
+    </clipPath>
+    <style>
+      .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace; }
+      @keyframes pulseDot {
+        0%, 100% { opacity: 0.45; }
+        50% { opacity: 1; }
+      }
+      @keyframes scanY {
+        0% { transform: translateY(-48px); }
+        100% { transform: translateY(200px); }
+      }
+      @keyframes barScale1 {
+        0%, 8% { transform: scaleX(0); }
+        36%, 84% { transform: scaleX(0.91); }
+        96%, 100% { transform: scaleX(0); }
+      }
+      @keyframes barScale2 {
+        0%, 18% { transform: scaleX(0); }
+        46%, 84% { transform: scaleX(0.74); }
+        96%, 100% { transform: scaleX(0); }
+      }
+      @keyframes barScale3 {
+        0%, 28% { transform: scaleX(0); }
+        56%, 84% { transform: scaleX(1); }
+        96%, 100% { transform: scaleX(0); }
+      }
+      @keyframes blinkCursor {
+        0%, 49% { opacity: 1; }
+        50%, 100% { opacity: 0; }
+      }
+      @keyframes ringBreath {
+        0%, 100% { stroke-opacity: 0.28; }
+        50% { stroke-opacity: 0.85; }
+      }
+      .dot-live { animation: pulseDot 2.2s ease-in-out infinite; }
+      .scanline { animation: scanY 3.8s linear infinite; }
+      .fill-1, .fill-2, .fill-3 { transform-box: fill-box; transform-origin: left center; }
+      .fill-1 { animation: barScale1 5.4s cubic-bezier(0.22, 1, 0.36, 1) infinite; }
+      .fill-2 { animation: barScale2 5.4s cubic-bezier(0.22, 1, 0.36, 1) infinite; }
+      .fill-3 { animation: barScale3 5.4s cubic-bezier(0.22, 1, 0.36, 1) infinite; }
+      .cursor { animation: blinkCursor 1.1s steps(1) infinite; }
+      .shield-ring { animation: ringBreath 3.6s ease-in-out infinite; }
+      @media (prefers-reduced-motion: reduce) {
+        .dot-live, .scanline, .fill-1, .fill-2, .fill-3, .cursor, .shield-ring {
+          animation: none;
+        }
+        .fill-1 { transform: scaleX(0.91); }
+        .fill-2 { transform: scaleX(0.74); }
+        .fill-3 { transform: scaleX(1); }
+        .scanline { opacity: 0; }
+      }
+    </style>
+  </defs>
+
+  <!-- Card background -->
+  <rect x="1" y="1" width="958" height="278" rx="18" fill="url(#bg)" stroke="#1e293b" stroke-width="1.5"/>
+  <rect x="1" y="1" width="958" height="278" rx="18" fill="url(#grid)"/>
+
+  <!-- Subtle top accent rule -->
+  <rect x="44" y="1" width="210" height="2.5" rx="1.25" fill="url(#accent)"/>
+
+  <!-- Soft ambient light blobs -->
+  <circle cx="145" cy="95" r="120" fill="#0ea5e9" opacity="0.06"/>
+  <circle cx="805" cy="185" r="130" fill="#10b981" opacity="0.05"/>
+
+  <!-- Shield / emblem -->
+  <g transform="translate(46, 52)">
+    <rect x="0" y="0" width="52" height="52" rx="13" fill="#0f1b28" stroke="#1e3a52" stroke-width="1.2"/>
+    <path class="shield-ring" d="M26 10 L40 15.5 V26.5 C40 34.4 33.8 40.3 26 42.5 C18.2 40.3 12 34.4 12 26.5 V15.5 Z" fill="none" stroke="url(#accent)" stroke-width="1.9" stroke-linejoin="round"/>
+    <path d="M20.5 26.4 L24.5 30.2 L32 22.2" fill="none" stroke="#34d399" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+
+  <!-- Title & subtitle -->
+  <text x="114" y="81" class="sans" font-size="38" font-weight="700" fill="#f1f5f9" letter-spacing="-0.8">SlimClean</text>
+  <rect x="303" y="59" width="56" height="24" rx="12" fill="#0f2332" stroke="#1f445c" stroke-width="1"/>
+  <text x="331" y="75" class="mono" font-size="11.5" font-weight="600" fill="#38bdf8" text-anchor="middle">v1.4.0</text>
+
+  <text x="48" y="138" class="sans" font-size="16" fill="#94a3b8">Pulitore Windows minimale in Rust puro.</text>
+  <text x="48" y="162" class="sans" font-size="16" fill="#cbd5e1">Solo cache verificabili, quarantena reversibile, zero telemetria.</text>
+
+  <!-- Compact metadata pills -->
+  <g transform="translate(48, 194)">
+    <rect x="0" y="0" width="110" height="30" rx="8" fill="#111b26" stroke="#223244" stroke-width="1"/>
+    <circle cx="15" cy="15" r="3.5" fill="#34d399" class="dot-live"/>
+    <text x="27" y="19.5" class="mono" font-size="11.5" fill="#cbd5e1">~632 KB CLI</text>
+
+    <rect x="120" y="0" width="124" height="30" rx="8" fill="#111b26" stroke="#223244" stroke-width="1"/>
+    <text x="182" y="19.5" class="mono" font-size="11.5" fill="#cbd5e1" text-anchor="middle">0 crates esterni</text>
+
+    <rect x="254" y="0" width="108" height="30" rx="8" fill="#111b26" stroke="#223244" stroke-width="1"/>
+    <text x="308" y="19.5" class="mono" font-size="11.5" fill="#38bdf8" text-anchor="middle">fail-closed</text>
+
+    <rect x="372" y="0" width="102" height="30" rx="8" fill="#111b26" stroke="#223244" stroke-width="1"/>
+    <text x="423" y="19.5" class="mono" font-size="11.5" fill="#94a3b8" text-anchor="middle">GUI GPUI</text>
+  </g>
+
+  <!-- Minimal terminal preview -->
+  <g>
+    <rect x="546" y="46" width="372" height="188" rx="12" fill="#090e14" stroke="#223244" stroke-width="1.2"/>
+    <rect x="546" y="46" width="372" height="30" rx="12" fill="#111824"/>
+    <rect x="546" y="64" width="372" height="12" fill="#111824"/>
+    <line x1="546" y1="76" x2="918" y2="76" stroke="#1e293b" stroke-width="1"/>
+    <circle cx="566" cy="61" r="4.2" fill="#475569"/>
+    <circle cx="580" cy="61" r="4.2" fill="#475569"/>
+    <circle cx="594" cy="61" r="4.2" fill="#34d399" opacity="0.8"/>
+    <text x="614" y="65" class="mono" font-size="11" fill="#64748b">slimclean --scan</text>
+
+    <g clip-path="url(#termClip)">
+      <rect class="scanline" x="546" y="76" width="372" height="46" fill="url(#scanSweep)"/>
+    </g>
+
+    <!-- Rows -->
+    <text x="566" y="103" class="mono" font-size="11.5" fill="#e2e8f0">temp / updater</text>
+    <rect x="690" y="94" width="152" height="10" rx="5" fill="#172230"/>
+    <g clip-path="url(#barClip1)">
+      <rect class="fill-1" x="690" y="94" width="152" height="10" fill="#38bdf8"/>
+    </g>
+    <text x="898" y="103" class="mono" font-size="10.5" fill="#34d399" text-anchor="end">sicura</text>
+
+    <text x="566" y="133" class="mono" font-size="11.5" fill="#e2e8f0">browser / dumps</text>
+    <rect x="690" y="124" width="152" height="10" rx="5" fill="#172230"/>
+    <g clip-path="url(#barClip2)">
+      <rect class="fill-2" x="690" y="124" width="152" height="10" fill="#22d3ee"/>
+    </g>
+    <text x="898" y="133" class="mono" font-size="10.5" fill="#34d399" text-anchor="end">sicura</text>
+
+    <text x="566" y="163" class="mono" font-size="11.5" fill="#e2e8f0">residui appdata</text>
+    <rect x="690" y="154" width="152" height="10" rx="5" fill="#172230"/>
+    <g clip-path="url(#barClip3)">
+      <rect class="fill-3" x="690" y="154" width="152" height="10" fill="#34d399"/>
+    </g>
+    <text x="898" y="163" class="mono" font-size="10.5" fill="#fbbf24" text-anchor="end">quar.</text>
+
+    <line x1="566" y1="184" x2="898" y2="184" stroke="#1e293b" stroke-width="1"/>
+    <text x="566" y="209" class="mono" font-size="11" fill="#94a3b8">&gt; sola lettura finche' non confermi SI</text>
+    <rect class="cursor" x="822" y="199" width="7" height="12" rx="1" fill="#38bdf8"/>
+  </g>
+</svg>

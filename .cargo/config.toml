@@ -1,0 +1,9 @@
+# Compilazione mirata alla CPU host (x86_64).
+# Il binario risultante non e' pensato per essere ridistribuito su CPU diverse.
+[target.x86_64-pc-windows-msvc]
+rustflags = [
+    "-C", "target-cpu=native",
+    "-C", "target-feature=+crt-static",
+    "-C", "link-arg=/OPT:REF",
+    "-C", "link-arg=/OPT:ICF",
+]

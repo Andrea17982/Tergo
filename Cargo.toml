@@ -1,0 +1,43 @@
+[package]
+name = "slimclean"
+version = "1.4.0"
+edition = "2021"
+description = "Pulizia Windows minima e a rischio zero, compilata per questo PC"
+publish = false
+
+[lib]
+name = "slimclean"
+path = "src/lib.rs"
+
+[[bin]]
+name = "slimclean"
+path = "src/main.rs"
+
+[[bin]]
+name = "slimclean-gui"
+path = "src/gui/main.rs"
+required-features = ["gui"]
+
+[features]
+default = []
+gui = ["dep:gpui", "dep:gpui_platform"]
+
+[dependencies]
+gpui = { version = "0.3.0", optional = true }
+gpui_platform = { version = "0.3.0", optional = true }
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+incremental = false
+
+# Profilo per la UI GPU: ottimizzazione leggera, LTO thin e strip per tenere
+# il binario piccolo senza i tempi del LTO fat di GPUI.
+[profile.gui]
+inherits = "release"
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
