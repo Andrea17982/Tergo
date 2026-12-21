@@ -9,7 +9,7 @@ Un pulitore Windows piccolo, leggibile e prudente, scritto in **Rust puro**.
 L'obiettivo è semplice: liberare spazio reale (cache, updater dimenticati, residui in `AppData`, vecchie sessioni AI concluse) **senza** comportamento da "tweaker", **senza** toccare registro, servizi o file personali e **senza** chiedere fiducia cieca. Ogni modifica parte da una scansione in sola lettura; tutto ciò che non è chiaramente rigenerabile finisce in una quarantena reversibile con manifest.
 
 - **Console (`tergo.exe`)**: ~690 KB, CRT statico, zero dipendenze esterne (solo DLL di sistema Windows + `winsqlite3.dll` caricata dinamicamente quando serve), nessuna rete, nessun installer.
-- **UI nativa GPU opzionale (`tergo-gui.exe`)**: ~8,1 MB, costruita con **GPUI 0.3** (Direct3D 11 + DirectWrite, nessuna WebView) tramite `--features gui`. Il binario console non dipende da GPUI.
+- **UI nativa GPU opzionale (`tergo-gui.exe`)**: ~8,5 MB, costruita con **[rust-glass](https://github.com/MasterKPG/rust-glass) 0.4** (stile Liquid Glass, wgpu su Direct3D 12/Vulkan, nessuna WebView) tramite `--features gui`. A finestra ferma non consuma CPU. Il binario console non dipende dalla GUI.
 
 ---
 
@@ -58,12 +58,19 @@ Opzioni principali: `--all` (solo con `--clean`), `--only LISTA`, `--dev-extra L
 ### UI nativa GPU (opzionale)
 
 ```powershell
-# Richiede rustc >= 1.100.1 (GPUI 0.3 usa std::mem::DropGuard)
+# Richiede rustc >= 1.90 (rust-glass 0.4, edition 2024)
 cargo build --profile gui --features gui --bin tergo-gui
-.\target\gui\tergo-gui.exe                              # tab: clean | windows | sessions | appdata | quarantine
+.\target\gui\tergo-gui.exe                              # tab: all | clean | windows | sessions | appdata | quarantine
 ```
 
-Copre tutte le 5 schede con parità rispetto alla console: categorie con soglia d'età configurabile, sottovoci `devcache` + toggle `readonly`, diagnostica "perché protetto", **Pulizia Windows** (`cleanmgr /d`, `/sageset:1`, `/sagerun:1`, `/autoclean`, Sensore memoria, Archiviazione, Cestino, shader cache GPU, dump sistema, DISM, Delivery Optimization, Docker), sessioni AI, residui AppData (con "in forse", shim orfani ed escluse), quarantena selettiva e pulsante **Riavvia admin (UAC)**.
+Interfaccia minimale in stile Apple (barra laterale in vetro, righe in stile Impostazioni, tema chiaro/scuro di Windows) con sei schede:
+
+- **Tutto in uno** (predefinita): mostra lo spazio stimato e i cinque gruppi (Pulizia sicura, Windows, Sessioni AI, Residui AppData, Svuota quarantena), ognuno con interruttore e link **Modifica** alla sua scheda. Il pulsante **Pulisci tutto** esegue in un colpo solo tutto ciò che è selezionato, dopo una sola conferma con l'elenco delle azioni: prima le quarantene reversibili, poi pulizie, strumenti Windows e Cestino, per ultima l'eventuale eliminazione definitiva dalla quarantena. Di default sono incluse solo voci sicure o reversibili.
+- **Pulizia sicura**: soglia d'età, categorie, sottovoci `devcache` + toggle `readonly`, "perché alcuni file restano".
+- **Windows**: Sensore memoria e Archiviazione, Pulizia disco (`cleanmgr /d`, `/sageset:1`, `/sagerun:1`, `/autoclean`), shader cache GPU, dump sistema, Delivery Optimization, DISM, Docker, Cestino.
+- **Sessioni AI**, **Residui AppData** (con "in forse", shim orfani e cartelle protette) e **Quarantena** (ripristino o eliminazione selettiva).
+
+Ogni scheda ha anche il proprio pulsante nella barra flottante in basso; analisi e pulizie girano in background con avanzamento passo per passo e riepilogo finale. Le voci che richiedono l'amministratore si sbloccano con **Riavvia come admin (UAC)**.
 
 ---
 
@@ -117,7 +124,7 @@ src/
   sqlite.rs       wrapper dinamico su winsqlite3.dll (no dipendenze C)
   win.rs          FFI Win32 (delete_file_safe, registro, processi, UAC, Cestino)
   ui.rs           menu console e runner CLI (--scan, --clean, --full, --sessions)
-  gui/main.rs     UI nativa GPU GPUI (solo con --features gui)
+  gui/main.rs     UI nativa GPU rust-glass + Tutto in uno (solo con --features gui)
 
 tests/
   e2e.ps1         categorie cache/temp in sandbox isolata

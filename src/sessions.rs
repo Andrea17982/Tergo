@@ -22,7 +22,6 @@ use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::{Duration, SystemTime};
 
 /// Una sessione aggiornata meno di 24 ore fa resta protetta.
@@ -342,7 +341,7 @@ impl GitCache {
             return *value;
         }
         let dirty = if Path::new(dir).is_dir() {
-            match Command::new("git")
+            match win::command("git")
                 .args([
                     "-C",
                     dir,
@@ -697,7 +696,7 @@ fn opencode_cli_available() -> bool {
 }
 
 fn opencode_cmd(args: &[&str]) -> Option<std::process::Output> {
-    Command::new("cmd.exe")
+    win::command("cmd.exe")
         .args(["/C", "opencode"])
         .args(args)
         .output()

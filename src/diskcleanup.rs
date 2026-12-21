@@ -12,7 +12,6 @@ use crate::win;
 use std::env;
 use std::fs;
 use std::path::PathBuf;
-use std::process::Command;
 use std::time::{Duration, SystemTime};
 
 #[derive(Default, Debug, Clone)]
@@ -224,7 +223,7 @@ pub const MAX_CLEANMGR_PROFILE: u32 = 9999;
 /// Avvia l'interfaccia ufficiale di Pulizia disco di Windows sull'unità di sistema.
 pub fn launch_cleanmgr() -> Result<i32, String> {
     let system_drive = env::var("SystemDrive").unwrap_or_else(|_| "C:".to_string());
-    Command::new(system32("cleanmgr.exe"))
+    win::command(system32("cleanmgr.exe"))
         .arg("/d")
         .arg(system_drive)
         .status()
@@ -240,7 +239,7 @@ pub fn launch_cleanmgr_sageset(profile_id: u32) -> Result<i32, String> {
             "profilo cleanmgr non valido ({profile_id}): usa 0-{MAX_CLEANMGR_PROFILE}"
         ));
     }
-    Command::new(system32("cleanmgr.exe"))
+    win::command(system32("cleanmgr.exe"))
         .arg(format!("/sageset:{profile_id}"))
         .status()
         .map(|status| status.code().unwrap_or(-1))
@@ -254,7 +253,7 @@ pub fn launch_cleanmgr_sagerun(profile_id: u32) -> Result<i32, String> {
             "profilo cleanmgr non valido ({profile_id}): usa 0-{MAX_CLEANMGR_PROFILE}"
         ));
     }
-    Command::new(system32("cleanmgr.exe"))
+    win::command(system32("cleanmgr.exe"))
         .arg(format!("/sagerun:{profile_id}"))
         .status()
         .map(|status| status.code().unwrap_or(-1))
@@ -263,7 +262,7 @@ pub fn launch_cleanmgr_sagerun(profile_id: u32) -> Result<i32, String> {
 
 /// Esegue `cleanmgr /autoclean` (file residui dopo upgrade di Windows).
 pub fn launch_cleanmgr_autoclean() -> Result<i32, String> {
-    Command::new(system32("cleanmgr.exe"))
+    win::command(system32("cleanmgr.exe"))
         .arg("/autoclean")
         .status()
         .map(|status| status.code().unwrap_or(-1))
@@ -313,7 +312,7 @@ pub fn open_storage_settings() -> Result<(), String> {
 }
 
 fn run_dism(args: &[&str]) -> Result<i32, String> {
-    Command::new(system32("Dism.exe"))
+    win::command(system32("Dism.exe"))
         .args(args)
         .status()
         .map(|status| status.code().unwrap_or(-1))
@@ -339,7 +338,7 @@ pub fn clean_delivery_optimization() -> Result<i32, String> {
         .join("v1.0")
         .join("powershell.exe");
     let script = "Import-Module DeliveryOptimization -ErrorAction Stop; Delete-DeliveryOptimizationCache -Force";
-    Command::new(powershell)
+    win::command(powershell)
         .args(["-NoProfile", "-NonInteractive", "-Command", script])
         .status()
         .map(|status| status.code().unwrap_or(-1))
@@ -348,7 +347,7 @@ pub fn clean_delivery_optimization() -> Result<i32, String> {
 
 /// Vero se il client Docker risponde (daemon attivo).
 pub fn docker_available() -> bool {
-    Command::new("docker")
+    win::command("docker")
         .args(["version", "--format", "{{.Server.Version}}"])
         .output()
         .map(|output| output.status.success())
@@ -358,7 +357,7 @@ pub fn docker_available() -> bool {
 /// `docker system prune --force`: rimuove container fermati, reti non usate,
 /// immagini dangling e build cache. NON usa `-a` e NON usa `--volumes`.
 pub fn docker_system_prune() -> Result<i32, String> {
-    Command::new("docker")
+    win::command("docker")
         .args(["system", "prune", "--force"])
         .status()
         .map(|status| status.code().unwrap_or(-1))

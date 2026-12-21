@@ -4,10 +4,10 @@ Leggi `HANDOFF.md` all'avvio di ogni nuova sessione per lo stato aggiornato del 
 
 ## Panoramica
 
-**Tergo 1.5.1** (`tergo`, `publish = false`, Rust edition 2021) e' un pulitore Windows minimale e prudente, scritto in italiano (documentazione, CLI, UI e commenti sono in italiano: mantieni questa convenzione).
+**Tergo 1.6.0** (`tergo`, `publish = false`, Rust edition 2021) e' un pulitore Windows minimale e prudente, scritto in italiano (documentazione, CLI, UI e commenti sono in italiano: mantieni questa convenzione).
 
 - Binario console principale: `tergo.exe` (senza dipendenze esterne, solo DLL di sistema Windows + `winsqlite3.dll` caricata dinamicamente quando serve, CRT statico, nessuna rete).
-- Binario GUI opzionale: `tergo-gui.exe` (UI nativa GPU con `gpui` / `gpui_platform` 0.3.0, abilitata solo con `--features gui`). Non aggiungere mai dipendenze GPUI al target default `tergo`.
+- Binario GUI opzionale: `tergo-gui.exe` (UI nativa GPU con `rust-glass` 0.4 su wgpu, abilitata solo con `--features gui`). Non aggiungere mai dipendenze GUI al target default `tergo`.
 - Repository GitHub: `https://github.com/Andrea17982/tergo`.
 
 ## Architettura (`src/`)
@@ -19,9 +19,9 @@ Leggi `HANDOFF.md` all'avvio di ogni nuova sessione per lo stato aggiornato del 
 - `src/orphans.rs`: rilevamento conservativo residui AppData tramite prove incrociate (inclusi Android Studio e IDE JetBrains via `product-info.json`), motivazione esatta per ogni cartella esclusa (`skipped`), shim `.cmd/.bat` orfani con controllo unita' montata, esclusioni locali da `%LOCALAPPDATA%\Tergo\esclusioni.txt` e quarantena reversibile con manifest (`quarantine_items`, `quarantine_shims`, `quarantine_external`, `list_quarantine`, `restore_items`, `purge_items`).
 - `src/sessions.rs`: pulizia facoltativa delle sessioni AI concluse (Claude Code, Codex, OpenCode via API ufficiale, Lumen su DB a app chiusa; Antigravity CLI e Copilot solo segnalazione). Espone `scan_sessions` e `clean_selected`.
 - `src/sqlite.rs`: wrapper dinamico su `winsqlite3.dll` (sola lettura per DB sessioni, scrittura solo Lumen).
-- `src/win.rs`: FFI Win32 (file/reparse/handle deletion, registro uninstall, processi/PID, drive fissi, UAC, Cestino, profilo macchina, `worker_count`).
+- `src/win.rs`: FFI Win32 (file/reparse/handle deletion, registro uninstall, processi/PID, drive fissi, UAC, Cestino, profilo macchina, `worker_count`). Ogni processo esterno va avviato con `win::command` (mai `Command::new` diretto): senza console imposta `CREATE_NO_WINDOW`, cosi' la GUI non fa lampeggiare terminali.
 - `src/ui.rs`: menu interattivo console (`1`–`6`, `S`/`T`/`N`, `I`, `D`, `X`, `G`, `R`, `P`, `L` con `D`/`H`, `A`, `K`, `F`, `W` con `1`–`9`/`A`/`S`/`M`, `E`, `Q`) e runner CLI.
-- `src/gui/main.rs`: UI nativa GPU GPUI (tab `clean`, `windows`, `sessions`, `appdata`, `quarantine`, soglie eta', sottovoci `devcache` e readonly opt-in, diagnostica escluse, "in forse" e shim orfani interattivi, quarantena selettiva, UAC, conferme modali, esecuzione in background usando le funzioni di libreria).
+- `src/gui/main.rs`: UI nativa GPU rust-glass (pagine `all` "Tutto in uno", `clean`, `windows`, `sessions`, `appdata`, `quarantine`; ogni pagina produce un piano di `Step` e il Tutto in uno li unisce in un solo lancio con una conferma; soglie eta', sottovoci `devcache` e readonly opt-in, diagnostica escluse, "in forse" e shim orfani, quarantena selettiva, UAC; thread di lavoro con `mpsc` + `Waker`, ricontrollo con analisi fresca prima di ogni quarantena). `TERGO_GUI_CAPTURE=<cartella>` (opzionale `TERGO_GUI_THEME=dark|light`) salva le schermate BMP senza finestra, in sola lettura.
 
 ## Test (`tests/`)
 
@@ -34,7 +34,7 @@ Leggi `HANDOFF.md` all'avvio di ogni nuova sessione per lo stato aggiornato del 
 
 ## Comandi di build e verifica
 
-Toolchain osservata: `rustc 1.100.1` / `cargo 1.100.1` (`stable-x86_64-pc-windows-msvc`). `gpui 0.3.0` richiede `rustc >= 1.100.1` (`std::mem::DropGuard` assente in 1.99.1).
+Toolchain osservata: `rustc 1.100.1` / `cargo 1.100.1` (`stable-x86_64-pc-windows-msvc`). `rust-glass 0.4` richiede `rustc >= 1.90` (edition 2024).
 
 ```powershell
 cargo test
