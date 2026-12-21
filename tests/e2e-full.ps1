@@ -1,5 +1,5 @@
 ﻿# Test end-to-end della pulizia completa guidata (--full) in completo isolamento.
-# Le risposte sono: Fase 1 SI, Fase 2 SI, Cestino NO, Fase 5 sessioni AI SI,
+# Le risposte sono: riavvio UAC NO, Fase 1 SI, Fase 2 SI, Cestino NO, Pulizia disco NO, Fase 5 sessioni AI SI,
 # elemento in forse (Adobe) SI. USERPROFILE, APPDATA, LOCALAPPDATA e PATH sono
 # finti: nessun dato reale (sessioni AI, Docker, Cestino) puo' essere toccato.
 $ErrorActionPreference = 'Stop'
@@ -86,7 +86,12 @@ try {
     } catch {
         $rbItems = 0
     }
-    $answers = if ($rbItems -gt 0) { "SI`nSI`nNO`nSI`nSI`n" } else { "SI`nSI`nSI`nSI`n" }
+    $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
+        [Security.Principal.WindowsBuiltInRole]::Administrator)
+    if ($isAdmin) { throw 'e2e-full.ps1 va eseguito da utente standard (non amministratore)' }
+    # Ordine dei prompt (utente standard): riavvio UAC (NO), Fase 1 (SI), Fase 2 (SI),
+    # [Cestino (NO) se pieno], Pulizia disco senza admin (NO), Fase 5 (SI), Fase 6 Adobe (SI).
+    $answers = if ($rbItems -gt 0) { "NO`nSI`nSI`nNO`nNO`nSI`nSI`n" } else { "NO`nSI`nSI`nNO`nSI`nSI`n" }
     $output = ''
     $code = $null
     try {
@@ -112,6 +117,8 @@ try {
     } else {
         if ($output -notmatch 'Cestino: già vuoto\.') { throw "Riga Cestino vuoto mancante`n$output" }
     }
+    if ($output -notmatch 'Riavviare come amministratore\?') { throw "Proposta di riavvio UAC mancante`n$output" }
+    if ($output -notmatch 'Pulizia disco di Windows saltata') { throw "Pulizia disco senza admin non proposta`n$output" }
     if ($output -notmatch 'Docker non attivo o non installato') { throw "Docker non doveva essere rilevato nel PATH finto`n$output" }
     if ($output -notmatch 'Fase 5 - Sessioni AI concluse') { throw "Fase 5 sessioni AI mancante`n$output" }
     if ($output -notmatch 'Pulizia sessioni AI terminata') { throw "Pulizia sessioni AI non eseguita`n$output" }

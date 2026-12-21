@@ -4,7 +4,7 @@ Leggi `HANDOFF.md` all'avvio di ogni nuova sessione per lo stato aggiornato del 
 
 ## Panoramica
 
-**Tergo 1.5.0** (`tergo`, `publish = false`, Rust edition 2021) e' un pulitore Windows minimale e prudente, scritto in italiano (documentazione, CLI, UI e commenti sono in italiano: mantieni questa convenzione).
+**Tergo 1.5.1** (`tergo`, `publish = false`, Rust edition 2021) e' un pulitore Windows minimale e prudente, scritto in italiano (documentazione, CLI, UI e commenti sono in italiano: mantieni questa convenzione).
 
 - Binario console principale: `tergo.exe` (senza dipendenze esterne, solo DLL di sistema Windows + `winsqlite3.dll` caricata dinamicamente quando serve, CRT statico, nessuna rete).
 - Binario GUI opzionale: `tergo-gui.exe` (UI nativa GPU con `gpui` / `gpui_platform` 0.3.0, abilitata solo con `--features gui`). Non aggiungere mai dipendenze GPUI al target default `tergo`.
@@ -13,7 +13,7 @@ Leggi `HANDOFF.md` all'avvio di ogni nuova sessione per lo stato aggiornato del 
 ## Architettura (`src/`)
 
 - `src/lib.rs`: esporta i moduli condivisi (`cleaner`, `diskcleanup`, `orphans`, `sessions`, `sqlite`, `ui`, `win`).
-- `src/main.rs`: parsing CLI (`--scan`, `--explain`, `--windows`, `--cleanmgr`, `--storage-sense`, `--clean`, `--quarantine-orphans`, `--quarantine-shims`, `--sessions`, `--full`, `--elevate`, `--age-hours`, `--only`, `--all`, `--dev-extra`, `--dev-all`, `--include-readonly`, `--recent-questionable`, `--yes`, `--help`, `--version`) e orchestrazione.
+- `src/main.rs`: parsing CLI (`--scan`, `--explain`, `--windows`, `--cleanmgr`, `--storage-sense`, `--clean`, `--quarantine-orphans`, `--quarantine-shims`, `--quarantine-questionable`, `--sessions`, `--full`, `--elevate`, `--age-hours`, `--only`, `--all`, `--dev-extra`, `--dev-all`, `--include-readonly`, `--recent-questionable`, `--yes`, `--help`, `--version`) e orchestrazione.
 - `src/cleaner.rs`: regole cache/temp (`temp` + `SquirrelTemp`, `updater`, `dumps` + `CrashReportClient`, `browser` Chromium/Opera/Arc/Gecko/WebView2, `devcache` modulare con 14 `DevTarget` e `unlock_readonly_devcache` opt-in, `prefetch`), `scan_all` / `scan_all_with_opts`, `clean_cats` / `clean_cats_with_opts`, `scan_extra`, `clean_extra`.
 - `src/diskcleanup.rs`: integrazione Pulizia disco di Windows (`cleanmgr.exe /d`, `/sageset:N`, `/sagerun:N`, `/autoclean`, lettura `StateFlagsNNNN`), apertura Impostazioni Sensore memoria/Archiviazione (`ms-settings:storagepolicies`, `ms-settings:storagesense`), shader cache GPU, dump sistema/WER, `Dism.exe` (`AnalyzeComponentStore` / `StartComponentCleanup`, **mai** `/ResetBase`), `Delete-DeliveryOptimizationCache`, `docker system prune --force` (mai `-a` o `--volumes`), stato Storage Sense.
 - `src/orphans.rs`: rilevamento conservativo residui AppData tramite prove incrociate (inclusi Android Studio e IDE JetBrains via `product-info.json`), motivazione esatta per ogni cartella esclusa (`skipped`), shim `.cmd/.bat` orfani con controllo unita' montata, esclusioni locali da `%LOCALAPPDATA%\Tergo\esclusioni.txt` e quarantena reversibile con manifest (`quarantine_items`, `quarantine_shims`, `quarantine_external`, `list_quarantine`, `restore_items`, `purge_items`).
@@ -25,7 +25,7 @@ Leggi `HANDOFF.md` all'avvio di ogni nuova sessione per lo stato aggiornato del 
 
 ## Test (`tests/`)
 
-- Unit test Rust: 28 `#[test]` distribuiti in `src/`.
+- Unit test Rust: 29 `#[test]` distribuiti in `src/`.
 - Script E2E PowerShell isolati (finti `USERPROFILE`/`APPDATA`/`LOCALAPPDATA`, nessun dato reale toccato):
   - `tests/e2e.ps1` (categorie cache/temp)
   - `tests/e2e-orphans.ps1` (residui AppData e ciclo quarantena/ripristino/eliminazione)
