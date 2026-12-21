@@ -808,7 +808,10 @@ enum Act {
     Goto(usize),
 }
 
+const ICON_RGBA: &[u8; 64 * 64 * 4] = include_bytes!("../../assets/tergo.rgba");
+
 struct TergoGui {
+    logo: Option<ImageId>,
     profile: Profile,
     dark: bool,
     page: usize,
@@ -840,6 +843,7 @@ impl TergoGui {
         let profile = win::build_profile();
         let admin = profile.admin;
         TergoGui {
+            logo: None,
             profile,
             dark: system_dark(),
             page,
@@ -1783,6 +1787,7 @@ fn plan_for_page(page: usize, s: &Scans, sel: &Sel, admin: bool) -> Vec<Planned>
 
 impl App for TergoGui {
     fn setup(&mut self, ctx: &mut Context) {
+        self.logo = Some(ctx.add_image(64, 64, ICON_RGBA.to_vec()));
         ctx.theme.dark = self.dark;
         ctx.theme.accent = Color::BLUE;
         ctx.theme.glass_tint = 0.3;
@@ -1851,7 +1856,12 @@ impl App for TergoGui {
         let mut side_act = Act::None;
         Panel::new("sidebar", side).padding(16.0).show(ctx, |ui| {
             let tc = ui.surface.text_color();
-            ui.styled_text("Tergo", TextStyle::new(22.0).weight(Weight::Bold), tc);
+            ui.horizontal(|ui| {
+                if let Some(logo) = self.logo {
+                    ui.image(logo, vec2(32.0, 32.0), 0.0);
+                }
+                ui.styled_text("Tergo", TextStyle::new(22.0).weight(Weight::Bold), tc);
+            });
             ui.caption(&format!("Pulizia Windows prudente · v{VERSION}"));
             ui.space(10.0);
             nav_list(ui, &mut self.page, &PAGES);
@@ -2072,6 +2082,11 @@ fn main() -> Result<(), String> {
     }
     let options = Options {
         title: "Tergo".into(),
+        icon: Some(rust_glass::WindowIcon {
+            width: 64,
+            height: 64,
+            rgba: ICON_RGBA.to_vec(),
+        }),
         size: (1120.0, 760.0),
         min_size: (860.0, 600.0),
         ..Default::default()

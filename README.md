@@ -30,6 +30,8 @@ L'obiettivo è semplice: liberare spazio reale (cache, updater dimenticati, resi
 
 ## Avvio rapido
 
+La compilazione per Windows usa Rust MSVC e il compilatore di risorse `rc.exe` del Windows SDK per incorporare [Spazio](assets/tergo.svg) in entrambi gli eseguibili. Le risorse sono già incluse nel repository.
+
 ```powershell
 # Build console (zero dipendenze esterne)
 cargo build --release
