@@ -4,12 +4,12 @@
 # finti: nessun dato reale (sessioni AI, Docker, Cestino) puo' essere toccato.
 $ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path -Parent $PSScriptRoot
-$exe = Join-Path $projectRoot 'target\release\slimclean.exe'
+$exe = Join-Path $projectRoot 'target\release\tergo.exe'
 if (-not (Test-Path -LiteralPath $exe)) {
     throw "Compila prima il binario: cargo build --release ($exe)"
 }
 
-$sandbox = Join-Path ([IO.Path]::GetTempPath()) ("slimclean-full-" + [guid]::NewGuid().ToString('N'))
+$sandbox = Join-Path ([IO.Path]::GetTempPath()) ("tergo-full-" + [guid]::NewGuid().ToString('N'))
 $homeDir = Join-Path $sandbox 'Home'
 $local = Join-Path $sandbox 'Local'
 $roaming = Join-Path $sandbox 'Roaming'
@@ -122,7 +122,7 @@ try {
     Assert-Path (Join-Path $roaming 'RecentApp\data.bin') $true 'RecentApp resta'
 
     # Quarantena: 3 elementi totali (Aseprite + sessione Claude + Adobe), manifest presenti.
-    $qroot = Join-Path $local 'SlimClean\Quarantena'
+    $qroot = Join-Path $local 'Tergo\Quarantena'
     $manifestItems = 0
     if (Test-Path -LiteralPath $qroot) {
         foreach ($batch in Get-ChildItem -LiteralPath $qroot -Directory) {

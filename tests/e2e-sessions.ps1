@@ -3,12 +3,12 @@
 # (Claude Code, Codex, OpenCode, Lumen) viene toccato.
 $ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path -Parent $PSScriptRoot
-$exe = Join-Path $projectRoot 'target\release\slimclean.exe'
+$exe = Join-Path $projectRoot 'target\release\tergo.exe'
 if (-not (Test-Path -LiteralPath $exe)) {
     throw "Compila prima il binario: cargo build --release ($exe)"
 }
 
-$sandbox = Join-Path ([IO.Path]::GetTempPath()) ("slimclean-sessions-" + [guid]::NewGuid().ToString('N'))
+$sandbox = Join-Path ([IO.Path]::GetTempPath()) ("tergo-sessions-" + [guid]::NewGuid().ToString('N'))
 $homeDir = Join-Path $sandbox 'Home'
 $local = Join-Path $sandbox 'Local'
 $roaming = Join-Path $sandbox 'Roaming'
@@ -32,7 +32,7 @@ function Set-OldTimes([string]$path, [datetime]$when) {
     }
 }
 
-function Invoke-Slimclean([string[]]$Arguments) {
+function Invoke-Tergo([string[]]$Arguments) {
     $previousUser = $env:USERPROFILE
     $previousLocal = $env:LOCALAPPDATA
     $previousRoaming = $env:APPDATA
@@ -104,7 +104,7 @@ try {
     & git -C $dirtyProject init -q 2>$null
     if ($LASTEXITCODE -ne 0) { throw 'git init non riuscito: il test richiede git nel PATH' }
     & git -C $dirtyProject config user.email 'test@example.invalid'
-    & git -C $dirtyProject config user.name 'SlimClean Test'
+    & git -C $dirtyProject config user.name 'Tergo Test'
     & git -C $dirtyProject add 'file.txt'
     & git -C $dirtyProject commit -q -m 'init'
     Set-Content -LiteralPath (Join-Path $dirtyProject 'file.txt') -Value 'modifica non committata'
@@ -140,7 +140,7 @@ try {
     }
 
     # ---------------- Anteprima (sola lettura) ----------------
-    $r = Invoke-Slimclean @('--sessions')
+    $r = Invoke-Tergo @('--sessions')
     if ($r.Code -ne 2) { throw "Anteprima --sessions: atteso codice 2, ottenuto $($r.Code)`n$($r.Output)" }
     Assert-Contains $r.Output 'Anteprima: nessuna sessione' 'anteprima --sessions'
     Assert-Contains $r.Output 'Claude Code' 'anteprima --sessions'
@@ -153,7 +153,7 @@ try {
     Assert-PathExists (Join-Path $claudeProj $oldId) 'anteprima non deve spostare nulla'
 
     # ---------------- Esecuzione ----------------
-    $r = Invoke-Slimclean @('--sessions', '--yes')
+    $r = Invoke-Tergo @('--sessions', '--yes')
     if ($r.Code -ne 0) { throw "--sessions --yes: atteso codice 0, ottenuto $($r.Code)`n$($r.Output)" }
     Assert-Contains $r.Output 'Pulizia sessioni AI terminata' 'esecuzione --sessions'
     Assert-Contains $r.Output 'Quarantena (reversibile con K): 4 elementi' 'esecuzione --sessions'
@@ -176,7 +176,7 @@ try {
     if ($dirtyContent.Trim() -ne 'modifica non committata') { throw 'Il file di progetto e'' stato modificato!' }
 
     # Quarantena: un lotto con manifest di 4 righe, ognuna con sorgente assoluta.
-    $quarantineRoot = Join-Path $local 'SlimClean\Quarantena'
+    $quarantineRoot = Join-Path $local 'Tergo\Quarantena'
     $batches = @(Get-ChildItem -LiteralPath $quarantineRoot -Directory -ErrorAction Stop | Where-Object { $_.Name -like 'batch-*' })
     if ($batches.Count -ne 1) { throw "Atteso 1 lotto di quarantena, trovati $($batches.Count)" }
     $batch = $batches[0].FullName
@@ -193,18 +193,18 @@ try {
     }
 
     # ---------------- Seconda anteprima: piu' nulla da pulire ----------------
-    $r = Invoke-Slimclean @('--sessions')
+    $r = Invoke-Tergo @('--sessions')
     if ($r.Code -ne 0) { throw "Anteprima dopo pulizia: atteso codice 0, ottenuto $($r.Code)`n$($r.Output)" }
     Assert-Contains $r.Output 'Nessuna sessione AI conclusa da pulire' 'anteprima dopo pulizia'
 
     # ---------------- Combinazioni non valide ----------------
-    $bad = Invoke-Slimclean @('--sessions', '--clean')
+    $bad = Invoke-Tergo @('--sessions', '--clean')
     if ($bad.Code -ne 2) { throw "--sessions --clean: atteso codice 2, ottenuto $($bad.Code)" }
-    $bad = Invoke-Slimclean @('--sessions', '--full')
+    $bad = Invoke-Tergo @('--sessions', '--full')
     if ($bad.Code -ne 2) { throw "--sessions --full: atteso codice 2, ottenuto $($bad.Code)" }
-    $bad = Invoke-Slimclean @('--sessions', '--elevate')
+    $bad = Invoke-Tergo @('--sessions', '--elevate')
     if ($bad.Code -ne 2) { throw "--sessions --elevate: atteso codice 2, ottenuto $($bad.Code)" }
-    $bad = Invoke-Slimclean @('--yes')
+    $bad = Invoke-Tergo @('--yes')
     if ($bad.Code -ne 2) { throw "--yes da solo: atteso codice 2, ottenuto $($bad.Code)" }
 
     Write-Host 'E2E sessioni: TUTTI I CONTROLLI SUPERATI'

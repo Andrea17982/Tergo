@@ -2,12 +2,12 @@
 # Usa un finto LOCALAPPDATA/APPDATA: nessun dato reale viene toccato.
 $ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path -Parent $PSScriptRoot
-$exe = Join-Path $projectRoot 'target\release\slimclean.exe'
+$exe = Join-Path $projectRoot 'target\release\tergo.exe'
 if (-not (Test-Path -LiteralPath $exe)) {
     throw "Compila prima il binario: cargo build --release ($exe)"
 }
 
-$sandbox = Join-Path ([IO.Path]::GetTempPath()) ("slimclean-orphans-" + [guid]::NewGuid().ToString('N'))
+$sandbox = Join-Path ([IO.Path]::GetTempPath()) ("tergo-orphans-" + [guid]::NewGuid().ToString('N'))
 $local = Join-Path $sandbox 'Local'
 $roaming = Join-Path $sandbox 'Roaming'
 
@@ -32,7 +32,7 @@ function Set-OldTimes([string]$root, [datetime]$when) {
         }
 }
 
-function Invoke-Slimclean([string[]]$Arguments, [string]$InputText) {
+function Invoke-Tergo([string[]]$Arguments, [string]$InputText) {
     $previousLocal = $env:LOCALAPPDATA
     $previousRoaming = $env:APPDATA
     try {
@@ -58,7 +58,7 @@ function Assert-Path([string]$path, [bool]$expected, [string]$label) {
 }
 
 function Get-QuarantineBatches {
-    $q = Join-Path $local 'SlimClean\Quarantena'
+    $q = Join-Path $local 'Tergo\Quarantena'
     if (-not (Test-Path -LiteralPath $q)) { return @() }
     return @(Get-ChildItem -LiteralPath $q -Directory -Force -ErrorAction SilentlyContinue)
 }
@@ -93,7 +93,7 @@ try {
     New-SandboxFile $roaming 'RecentApp\data.bin' 500
 
     # 1. Anteprima: nessuna modifica.
-    $preview = Invoke-Slimclean @('--quarantine-orphans') $null
+    $preview = Invoke-Tergo @('--quarantine-orphans') $null
     if ($preview.Code -ne 2) { throw "Anteprima: exit code $($preview.Code) invece di 2`n$($preview.Output)" }
     $rows = Get-CandidateRows $preview.Output
     $expectedRows = @('Local\SquareEnix', 'Roaming\.minecraft', 'Roaming\Aseprite')
@@ -109,7 +109,7 @@ try {
     Write-Host '  [ok] anteprima: 3 candidati attesi, nessuna modifica' -ForegroundColor DarkGray
 
     # 2. Quarantena effettiva tramite schermata di revisione L (tutti preselezionati -> V -> SI).
-    $moved = Invoke-Slimclean @() "l`nv`nsi`n`nq`n"
+    $moved = Invoke-Tergo @() "l`nv`nsi`n`nq`n"
     if ($moved.Code -ne 0) { throw "Quarantena: exit code $($moved.Code)`n$($moved.Output)" }
     if ($moved.Output -notmatch 'Quarantena completata') { throw "Output quarantena inatteso`n$($moved.Output)" }
     Assert-Path (Join-Path $roaming '.minecraft') $false '.minecraft in quarantena'
@@ -127,7 +127,7 @@ try {
     Write-Host '  [ok] quarantena: 3 cartelle spostate, manifest presente, il resto resta' -ForegroundColor DarkGray
 
     # 3. Ripristino tramite menu interattivo K (tutte -> ripristina -> SI).
-    $restore = Invoke-Slimclean @() "k`nt`nr`nSI`n`nq`n"
+    $restore = Invoke-Tergo @() "k`nt`nr`nSI`n`nq`n"
     if ($restore.Code -ne 0) { throw "Ripristino: exit code $($restore.Code)`n$($restore.Output)" }
     if ($restore.Output -notmatch 'Ripristino completato') { throw "Output ripristino inatteso`n$($restore.Output)" }
     Assert-Path (Join-Path $roaming '.minecraft\saves\world1\level.dat') $true '.minecraft ripristinato'
@@ -137,9 +137,9 @@ try {
     Write-Host '  [ok] ripristino interattivo: cartelle tornate al loro posto' -ForegroundColor DarkGray
 
     # 4. Nuova quarantena + eliminazione definitiva tramite K (E + ELIMINA).
-    $moved2 = Invoke-Slimclean @('--quarantine-orphans', '--yes') $null
+    $moved2 = Invoke-Tergo @('--quarantine-orphans', '--yes') $null
     if ($moved2.Code -ne 0) { throw "Seconda quarantena fallita`n$($moved2.Output)" }
-    $purge = Invoke-Slimclean @() "k`nt`ne`nELIMINA`n`nq`n"
+    $purge = Invoke-Tergo @() "k`nt`ne`nELIMINA`n`nq`n"
     if ($purge.Code -ne 0) { throw "Eliminazione: exit code $($purge.Code)`n$($purge.Output)" }
     if ($purge.Output -notmatch 'Eliminazione definitiva completata') { throw "Output eliminazione inatteso`n$($purge.Output)" }
     Assert-Path (Join-Path $roaming '.minecraft') $false '.minecraft eliminato definitivamente'

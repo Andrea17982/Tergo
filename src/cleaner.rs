@@ -1137,7 +1137,7 @@ mod tests {
     fn fixture(name: &str) -> PathBuf {
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
         let dir = env::temp_dir().join(format!(
-            "slimclean-test-{}-{}-{}",
+            "tergo-test-{}-{}-{}",
             name,
             std::process::id(),
             n

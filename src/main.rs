@@ -1,6 +1,6 @@
-use slimclean::cleaner::{Cat, CATS, DEFAULT_AGE_HOURS, MAX_AGE_HOURS, MIN_AGE_HOURS};
-use slimclean::ui;
-use slimclean::win;
+use tergo::cleaner::{Cat, CATS, DEFAULT_AGE_HOURS, MAX_AGE_HOURS, MIN_AGE_HOURS};
+use tergo::ui;
+use tergo::win;
 use std::env;
 use std::process;
 
@@ -8,25 +8,25 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 fn print_usage() {
     println!(
-        r#"SlimClean {VERSION} - pulizia Windows minima, a rischio zero
+        r#"Tergo {VERSION} - pulizia Windows minima, a rischio zero
 
 USO
-  slimclean                              menu interattivo (analisi finche' non confermi)
-  slimclean --scan                       analisi in sola lettura di tutte le categorie
-  slimclean --clean                      anteprima della pulizia delle categorie sicure
-  slimclean --clean --yes                esegue la pulizia delle categorie sicure
-  slimclean --clean --yes --all          include anche le categorie opzionali
-  slimclean --clean --yes --only LISTA   solo le categorie indicate (es. temp,updater,devcache)
-  slimclean --quarantine-orphans         anteprima dei residui AppData (nessuna modifica)
-  slimclean --quarantine-orphans --yes   sposta i residui AppData in quarantena (recuperabile)
-  slimclean --sessions                   anteprima delle sessioni AI concluse (sola lettura)
-  slimclean --sessions --yes             pulisci le sessioni AI concluse: Claude Code/Codex in
+  tergo                              menu interattivo (analisi finche' non confermi)
+  tergo --scan                       analisi in sola lettura di tutte le categorie
+  tergo --clean                      anteprima della pulizia delle categorie sicure
+  tergo --clean --yes                esegue la pulizia delle categorie sicure
+  tergo --clean --yes --all          include anche le categorie opzionali
+  tergo --clean --yes --only LISTA   solo le categorie indicate (es. temp,updater,devcache)
+  tergo --quarantine-orphans         anteprima dei residui AppData (nessuna modifica)
+  tergo --quarantine-orphans --yes   sposta i residui AppData in quarantena (recuperabile)
+  tergo --sessions                   anteprima delle sessioni AI concluse (sola lettura)
+  tergo --sessions --yes             pulisci le sessioni AI concluse: Claude Code/Codex in
                                          quarantena (recuperabile), OpenCode/Lumen rimossi
                                          dal loro database come i comandi ufficiali
-  slimclean --full                       pulizia completa guidata (automatica + strumenti Microsoft +
+  tergo --full                       pulizia completa guidata (automatica + strumenti Microsoft +
                                          Docker + sessioni AI + domande SI/no per ogni voce in forse)
-  slimclean --elevate                    riapre il menu come amministratore (UAC)
-  slimclean --age-hours N                soglia eta' in ore (min {MIN_AGE_HOURS}, default {DEFAULT_AGE_HOURS} = 7 giorni, max {MAX_AGE_HOURS})
+  tergo --elevate                    riapre il menu come amministratore (UAC)
+  tergo --age-hours N                soglia eta' in ore (min {MIN_AGE_HOURS}, default {DEFAULT_AGE_HOURS} = 7 giorni, max {MAX_AGE_HOURS})
 
 OPZIONI
   --age-hours N    proteggi i file modificati o creati meno di N ore fa (minimo 24)
@@ -45,11 +45,11 @@ OPZIONI
   -V, --version    mostra la versione
 
 UI GPU OPZIONALE (GPUI, nessuna tecnologia web)
-  slimclean-gui.exe [--tab=clean|sessions|appdata|quarantine]
+  tergo-gui.exe [--tab=clean|sessions|appdata|quarantine]
                     finestra nativa GPU: pulizia categorie, sessioni AI concluse,
                     residui AppData e quarantena, con conferma per ogni azione.
-                    Compilazione: cargo build --profile gui --features gui --bin slimclean-gui
-                    (slimclean.exe resta senza dipendenze e non include GPUI)
+                    Compilazione: cargo build --profile gui --features gui --bin tergo-gui
+                    (tergo.exe resta senza dipendenze e non include GPUI)
 
 CATEGORIE
   1  temp       File temporanei utente                       [sicura]
@@ -68,7 +68,7 @@ MENU INTERATTIVO (altri tasti)
   K  quarantena: ripristina o elimina definitivamente
   W  Pulizia disco di Windows: cleanmgr ufficiale, Cestino, shader cache,
      dump di sistema/WER, DISM, Delivery Optimization, Docker
-  E  riavvia come amministratore; aprendo slimclean.exe come amministratore
+  E  riavvia come amministratore; aprendo tergo.exe come amministratore
      le funzioni admin sono gia' attive
 
 SICUREZZA
@@ -78,7 +78,7 @@ SICUREZZA
   - nessuna modifica a registro, servizi, SysMain, Windows Update, startup o impostazioni
   - le categorie opzionali non sono mai selezionate di default
   - residui AppData: candidati solo se inattivi da >= 30 giorni e senza app/PATH/processi/progetti
-    corrispondenti; spostati in %LOCALAPPDATA%\SlimClean\Quarantena (ripristino con K nel menu)"#
+    corrispondenti; spostati in %LOCALAPPDATA%\Tergo\Quarantena (ripristino con K nel menu)"#
     );
 }
 
@@ -245,7 +245,7 @@ fn run() -> i32 {
         return 0;
     }
     if version {
-        println!("SlimClean {VERSION}");
+        println!("Tergo {VERSION}");
         return 0;
     }
 
@@ -309,9 +309,9 @@ fn run() -> i32 {
         match result {
             Ok(()) => {
                 if full {
-                    println!("SlimClean avviato come amministratore in una nuova finestra: rispondi ai prompt della pulizia completa.");
+                    println!("Tergo avviato come amministratore in una nuova finestra: rispondi ai prompt della pulizia completa.");
                 } else {
-                    println!("SlimClean avviato come amministratore in una nuova finestra.");
+                    println!("Tergo avviato come amministratore in una nuova finestra.");
                 }
                 return 0;
             }

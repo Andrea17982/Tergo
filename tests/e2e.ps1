@@ -1,14 +1,14 @@
-# Test end-to-end isolato: esegue slimclean.exe contro un finto LOCALAPPDATA
+# Test end-to-end isolato: esegue tergo.exe contro un finto LOCALAPPDATA
 # temporaneo. Nessun file reale dell'utente viene toccato.
 $ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path -Parent $PSScriptRoot
-$exe = Join-Path $projectRoot 'target\release\slimclean.exe'
+$exe = Join-Path $projectRoot 'target\release\tergo.exe'
 if (-not (Test-Path -LiteralPath $exe)) {
     throw "Compila prima il binario: cargo build --release ($exe)"
 }
 
-$sandbox = Join-Path ([IO.Path]::GetTempPath()) ("slimclean-e2e-" + [guid]::NewGuid().ToString('N'))
-$outside = Join-Path ([IO.Path]::GetTempPath()) ("slimclean-e2e-outside-" + [guid]::NewGuid().ToString('N'))
+$sandbox = Join-Path ([IO.Path]::GetTempPath()) ("tergo-e2e-" + [guid]::NewGuid().ToString('N'))
+$outside = Join-Path ([IO.Path]::GetTempPath()) ("tergo-e2e-outside-" + [guid]::NewGuid().ToString('N'))
 
 function New-File([string]$relative, [int]$bytes) {
     $full = Join-Path $sandbox $relative

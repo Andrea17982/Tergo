@@ -1238,7 +1238,7 @@ mod tests {
                 .map(|d| d.as_nanos())
                 .unwrap_or(0);
             let path = env::temp_dir().join(format!(
-                "slimclean-sessions-{tag}-{}-{nanos}",
+                "tergo-sessions-{tag}-{}-{nanos}",
                 std::process::id()
             ));
             fs::create_dir_all(&path).unwrap();

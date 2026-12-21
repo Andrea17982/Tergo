@@ -102,7 +102,7 @@ fn type_label(cat: Cat, admin: bool) -> &'static str {
 fn print_header(profile: &Profile, age_hours: u64) {
     let line = "=".repeat(86);
     println!("{}", c("1;36", &line));
-    println!("{}", c("1;36", " SlimClean 1.3  -  pulizia Windows minima, a rischio zero"));
+    println!("{}", c("1;36", " Tergo 1.3  -  pulizia Windows minima, a rischio zero"));
     println!("{}", c("1;36", &line));
 
     let mut os = profile.os_name.clone();
@@ -605,21 +605,21 @@ pub fn run_cli_scan(profile: &Profile, age_hours: u64) -> i32 {
         "\n {}",
         c(
             "2",
-            "Sola analisi: nessun file e' stato modificato. Per pulire: slimclean --clean --yes (--all per le opzionali)."
+            "Sola analisi: nessun file e' stato modificato. Per pulire: tergo --clean --yes (--all per le opzionali)."
         )
     );
     println!(
         " {}",
         c(
             "2",
-            "Per i residui AppData: slimclean (menu, poi L) oppure slimclean --quarantine-orphans [--yes]."
+            "Per i residui AppData: tergo (menu, poi L) oppure tergo --quarantine-orphans [--yes]."
         )
     );
     println!(
         " {}",
         c(
             "2",
-            "Per le sessioni AI concluse: slimclean (menu, poi A) oppure slimclean --sessions [--yes]."
+            "Per le sessioni AI concluse: tergo (menu, poi A) oppure tergo --sessions [--yes]."
         )
     );
     0
@@ -653,7 +653,7 @@ pub fn run_cli_quarantine_orphans(
         " {}",
         c(
             "2",
-            "Le cartelle vengono spostate in %LOCALAPPDATA%\\SlimClean\\Quarantena, non cancellate."
+            "Le cartelle vengono spostate in %LOCALAPPDATA%\\Tergo\\Quarantena, non cancellate."
         )
     );
     print_orphan_listing(&report, None, age_hours);
@@ -984,7 +984,7 @@ pub fn run_cli_sessions(profile: &Profile, confirmed: bool) -> i32 {
 
     println!(
         "\n {}",
-        c("1;36", "SlimClean — Sessioni AI concluse (sola lettura fino a conferma)")
+        c("1;36", "Tergo — Sessioni AI concluse (sola lettura fino a conferma)")
     );
     println!(
         " {}",
@@ -1178,7 +1178,7 @@ pub fn run_cli_clean(
 
     println!(
         "{}",
-        c("1;36", " SlimClean 1.3  -  pulizia definitiva (non passa dal Cestino)")
+        c("1;36", " Tergo 1.3  -  pulizia definitiva (non passa dal Cestino)")
     );
     let names: Vec<&str> = CATS
         .iter()
@@ -1286,7 +1286,7 @@ fn review_orphans(
         println!("{}", c("1;36", &line));
         println!(
             "{}",
-            c("1;36", " SlimClean - Residui app in AppData: revisione")
+            c("1;36", " Tergo - Residui app in AppData: revisione")
         );
         println!("{}", c("1;36", &line));
         let (total_bytes, total_files) = report.totals();
@@ -1345,7 +1345,7 @@ fn review_orphans(
             " {}",
             c(
                 "2",
-                " La quarantena SPOSTA le cartelle in %LOCALAPPDATA%\\SlimClean\\Quarantena: potrai ripristinarle con K."
+                " La quarantena SPOSTA le cartelle in %LOCALAPPDATA%\\Tergo\\Quarantena: potrai ripristinarle con K."
             )
         );
         for note in &report.notes {
@@ -1492,7 +1492,7 @@ fn manage_quarantine() -> (Option<String>, bool) {
         println!("{}", c("1;36", &line));
         println!(
             "{}",
-            c("1;36", " SlimClean - Quarantena: ripristina o elimina")
+            c("1;36", " Tergo - Quarantena: ripristina o elimina")
         );
         println!("{}", c("1;36", &line));
         if let Some(root) = orphans::quarantine_root() {
@@ -1764,7 +1764,7 @@ fn windows_disk_cleanup_submenu(profile: &Profile, age_hours: u64) -> (Option<St
         println!("{}", c("1;36", &line));
         println!(
             "{}",
-            c("1;36", " SlimClean - Pulizia disco di Windows (strumenti ufficiali)")
+            c("1;36", " Tergo - Pulizia disco di Windows (strumenti ufficiali)")
         );
         println!("{}", c("1;36", &line));
         println!(
@@ -1905,7 +1905,7 @@ fn windows_disk_cleanup_submenu(profile: &Profile, age_hours: u64) -> (Option<St
                         " {}",
                         c(
                             "33",
-                            "  SlimClean non e' elevato: potrai usare solo le voci utente. Per tutto, premi E dal menu."
+                            "  Tergo non e' elevato: potrai usare solo le voci utente. Per tutto, premi E dal menu."
                         )
                     );
                 }
@@ -1932,7 +1932,7 @@ fn windows_disk_cleanup_submenu(profile: &Profile, age_hours: u64) -> (Option<St
                         continue;
                     }
                 }
-                let _ = read_line("\n Premi Invio per tornare a SlimClean...");
+                let _ = read_line("\n Premi Invio per tornare a Tergo...");
             }
             "2" => {
                 if recycle.items == 0 {
@@ -2111,7 +2111,7 @@ fn windows_disk_cleanup_submenu(profile: &Profile, age_hours: u64) -> (Option<St
                         continue;
                     }
                 }
-                let _ = read_line("\n Premi Invio per tornare a SlimClean...");
+                let _ = read_line("\n Premi Invio per tornare a Tergo...");
             }
             "6" => {
                 if !profile.admin {
@@ -2219,7 +2219,7 @@ fn full_cleanup_wizard(profile: &Profile, age_hours: u64, interactive: bool) -> 
     }
     let line = "=".repeat(86);
     println!("{}", c("1;36", &line));
-    println!("{}", c("1;36", " SlimClean 1.4 - Pulizia completa guidata"));
+    println!("{}", c("1;36", " Tergo 1.4 - Pulizia completa guidata"));
     println!("{}", c("1;36", &line));
     println!(
         " Profilo: {} · soglia {} ({} ore) · {} worker I/O",
@@ -2244,7 +2244,7 @@ fn full_cleanup_wizard(profile: &Profile, age_hours: u64, interactive: bool) -> 
             " {}",
             c(
                 "2",
-                " Per includerli: esci, avvia slimclean.exe come amministratore (o --elevate) e premi F."
+                " Per includerli: esci, avvia tergo.exe come amministratore (o --elevate) e premi F."
             )
         );
     }
@@ -2680,7 +2680,7 @@ fn full_cleanup_wizard(profile: &Profile, age_hours: u64, interactive: bool) -> 
             " {}",
             c(
                 "2",
-                "  Elenco dettagliato e protezioni: menu con A oppure slimclean --sessions."
+                "  Elenco dettagliato e protezioni: menu con A oppure tergo --sessions."
             )
         );
         if ask(" Pulisco le sessioni AI concluse? Scrivi SI per confermare: ") == Some(true) {

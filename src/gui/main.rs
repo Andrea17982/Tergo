@@ -1,7 +1,7 @@
-//! UI nativa GPU di SlimClean, costruita con GPUI (nessuna tecnologia web).
+//! UI nativa GPU di Tergo, costruita con GPUI (nessuna tecnologia web).
 //!
-//! Binario opzionale, separato da `slimclean.exe`:
-//!   cargo build --profile gui --features gui --bin slimclean-gui
+//! Binario opzionale, separato da `tergo.exe`:
+//!   cargo build --profile gui --features gui --bin tergo-gui
 //!
 //! Tutte le operazioni distruttive richiedono una conferma esplicita in una
 //! finestra modale; le analisi e le pulizie girano in background sul thread
@@ -14,10 +14,10 @@ use gpui::{
     WindowOptions, div, px, rgb, size,
 };
 use gpui_platform::application;
-use slimclean::cleaner::{self, Safety, ScanReport, CATS, DEFAULT_AGE_HOURS};
-use slimclean::orphans::{self, OrphanReport, QuarantineItem};
-use slimclean::sessions::{self, CliKind, SessionAction, SessionScan};
-use slimclean::win::{self, Profile};
+use tergo::cleaner::{self, Safety, ScanReport, CATS, DEFAULT_AGE_HOURS};
+use tergo::orphans::{self, OrphanReport, QuarantineItem};
+use tergo::sessions::{self, CliKind, SessionAction, SessionScan};
+use tergo::win::{self, Profile};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -233,7 +233,7 @@ enum ConfirmKind {
     },
 }
 
-struct SlimCleanApp {
+struct TergoApp {
     profile: Profile,
     tab: Tab,
     selected: [bool; 6],
@@ -248,14 +248,14 @@ struct SlimCleanApp {
     confirm: Option<ConfirmDialog>,
 }
 
-impl SlimCleanApp {
+impl TergoApp {
     fn new(cx: &mut Context<Self>, tab: Tab) -> Self {
         let profile = win::build_profile();
         let mut selected = [false; 6];
         for cat in CATS {
             selected[cat.idx()] = cat.default_selected();
         }
-        let mut app = SlimCleanApp {
+        let mut app = TergoApp {
             profile,
             tab,
             selected,
@@ -442,7 +442,7 @@ impl SlimCleanApp {
         self.confirm = Some(ConfirmDialog {
             title: "Spostare i residui AppData in quarantena?".into(),
             lines,
-            warning: "Le cartelle vengono spostate in %LOCALAPPDATA%\\SlimClean\\Quarantena, non eliminate: puoi ripristinarle dalla scheda Quarantena.".into(),
+            warning: "Le cartelle vengono spostate in %LOCALAPPDATA%\\Tergo\\Quarantena, non eliminate: puoi ripristinarle dalla scheda Quarantena.".into(),
             confirm_label: "Sposta in quarantena".into(),
             kind: ConfirmKind::QuarantineAppData {
                 paths,
@@ -781,7 +781,7 @@ impl SlimCleanApp {
                                     .text_xl()
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(rgb(TEXT))
-                                    .child("SlimClean"),
+                                    .child("Tergo"),
                             )
                             .child(pill(format!("v{VERSION} · GPUI GPU"), ACCENT, 0x16264a)),
                     )
@@ -1553,7 +1553,7 @@ impl SlimCleanApp {
                 div()
                     .text_xs()
                     .text_color(rgb(MUTED))
-                    .child("Candidati solo se inattivi da almeno 30 giorni e senza app, PATH, processi, Start Menu o progetti corrispondenti. Spostati in %LOCALAPPDATA%\\SlimClean\\Quarantena, non eliminati."),
+                    .child("Candidati solo se inattivi da almeno 30 giorni e senza app, PATH, processi, Start Menu o progetti corrispondenti. Spostati in %LOCALAPPDATA%\\Tergo\\Quarantena, non eliminati."),
             );
 
         let mut content: Vec<AnyElement> = vec![header.into_any_element()];
@@ -1659,7 +1659,7 @@ impl SlimCleanApp {
                         div()
                             .text_xs()
                             .text_color(rgb(MUTED))
-                            .child("Per decidere una per una usa la pulizia completa guidata nella console: slimclean --full."),
+                            .child("Per decidere una per una usa la pulizia completa guidata nella console: tergo --full."),
                     )
                     .children(rows)
                     .into_any_element(),
@@ -1763,7 +1763,7 @@ impl SlimCleanApp {
                                     .text_sm()
                                     .text_color(rgb(MUTED))
                                     .child(format!(
-                                        "{} elementi · {} file · {} — in %LOCALAPPDATA%\\SlimClean\\Quarantena",
+                                        "{} elementi · {} file · {} — in %LOCALAPPDATA%\\Tergo\\Quarantena",
                                         fmt_int(count as u64),
                                         fmt_int(files),
                                         human(bytes)
@@ -1985,7 +1985,7 @@ fn tab_id(tab: Tab) -> &'static str {
     }
 }
 
-impl Render for SlimCleanApp {
+impl Render for TergoApp {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let content = match self.tab {
             Tab::Clean => self.render_clean_tab(cx),
@@ -2039,12 +2039,12 @@ fn main() {
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions {
-                    title: Some("SlimClean".into()),
+                    title: Some("Tergo".into()),
                     ..Default::default()
                 }),
                 ..Default::default()
             };
-            cx.open_window(options, move |_, cx| cx.new(|cx| SlimCleanApp::new(cx, initial_tab)))
+            cx.open_window(options, move |_, cx| cx.new(|cx| TergoApp::new(cx, initial_tab)))
                 .detach_and_log_err(cx);
             cx.activate(true);
         });

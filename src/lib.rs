@@ -1,7 +1,7 @@
-//! SlimClean: motore di pulizia, sessioni AI, quarantena e UI console.
+//! Tergo: motore di pulizia, sessioni AI, quarantena e UI console.
 //!
-//! La UI nativa GPU (GPUI) e' nel binario opzionale `slimclean-gui`
-//! (`--features gui`); il binario `slimclean` resta senza dipendenze.
+//! La UI nativa GPU (GPUI) e' nel binario opzionale `tergo-gui`
+//! (`--features gui`); il binario `tergo` resta senza dipendenze.
 
 pub mod cleaner;
 pub mod diskcleanup;

@@ -1,20 +1,20 @@
 [package]
-name = "slimclean"
+name = "tergo"
 version = "1.4.0"
 edition = "2021"
 description = "Pulizia Windows minima e a rischio zero, compilata per questo PC"
 publish = false
 
 [lib]
-name = "slimclean"
+name = "tergo"
 path = "src/lib.rs"
 
 [[bin]]
-name = "slimclean"
+name = "tergo"
 path = "src/main.rs"
 
 [[bin]]
-name = "slimclean-gui"
+name = "tergo-gui"
 path = "src/gui/main.rs"
 required-features = ["gui"]
 

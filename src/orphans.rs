@@ -13,7 +13,7 @@
 //!  - non viene modificata da almeno 30 giorni (o dalla soglia piu' alta).
 //!
 //! La pulizia non cancella nulla: sposta le cartelle in
-//! `%LOCALAPPDATA%\SlimClean\Quarantena\batch-<data>` con un manifest, cosi'
+//! `%LOCALAPPDATA%\Tergo\Quarantena\batch-<data>` con un manifest, cosi'
 //! ogni elemento puo' essere ripristinato nella posizione originale.
 
 use crate::win;
@@ -135,7 +135,7 @@ const PROTECTED_TOKENS: &[&str] = &[
     "identitynexusintegration",
     "toastnotificationmanagercompat",
     "peerdistrepub",
-    "slimclean",
+    "tergo",
     "vs",
     "revo",
     "meta",
@@ -690,9 +690,9 @@ fn parse_user_exclusions(text: &str) -> HashSet<String> {
 }
 
 /// Carica eventuali esclusioni locali dell'utente da
-/// `%LOCALAPPDATA%\SlimClean\esclusioni.txt` (una cartella per riga, `#` per commenti).
+/// `%LOCALAPPDATA%\Tergo\esclusioni.txt` (una cartella per riga, `#` per commenti).
 fn load_user_exclusions(local: &Path) -> HashSet<String> {
-    let path = local.join("SlimClean").join("esclusioni.txt");
+    let path = local.join("Tergo").join("esclusioni.txt");
     fs::read_to_string(path)
         .map(|text| parse_user_exclusions(&text))
         .unwrap_or_default()
@@ -1423,7 +1423,7 @@ struct ManifestEntry {
 const MANIFEST_NAME: &str = "manifest.tsv";
 
 pub fn quarantine_root() -> Option<PathBuf> {
-    env_path("LOCALAPPDATA").map(|local| local.join("SlimClean").join("Quarantena"))
+    env_path("LOCALAPPDATA").map(|local| local.join("Tergo").join("Quarantena"))
 }
 
 fn escape_field(text: &str) -> String {
@@ -2006,7 +2006,7 @@ mod tests {
     fn fixture(name: &str) -> PathBuf {
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
         let dir = env::temp_dir().join(format!(
-            "slimclean-orph-{}-{}-{}",
+            "tergo-orph-{}-{}-{}",
             name,
             std::process::id(),
             n
@@ -2169,7 +2169,7 @@ mod tests {
             idle_days: 50,
             hints: vec!["salvataggi"],
         };
-        let qroot = local.join("SlimClean").join("Quarantena");
+        let qroot = local.join("Tergo").join("Quarantena");
 
         // 1. Spostamento in quarantena.
         let moved = quarantine_into(&qroot, std::slice::from_ref(&cand), "20261215-120000");
