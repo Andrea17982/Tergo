@@ -7,6 +7,8 @@
 //! finestra modale; le analisi e le pulizie girano in background sul thread
 //! pool di GPUI, mai sul thread grafico.
 
+use std::collections::HashSet;
+use std::path::PathBuf;
 use gpui::{
     AnyElement, App, AppContext, Bounds, Context, Div, ElementId, FontWeight, InteractiveElement,
     IntoElement, ParentElement, QuitMode, Render, SharedString, Stateful,
@@ -14,10 +16,13 @@ use gpui::{
     WindowOptions, div, px, rgb, size,
 };
 use gpui_platform::application;
-use tergo::cleaner::{self, Safety, ScanReport, CATS, DEFAULT_AGE_HOURS};
-use tergo::orphans::{self, OrphanReport, QuarantineItem};
+use tergo::cleaner::{
+    self, Cat, CleanOptions, DEV_TARGETS, Safety, ScanReport, CATS, DEFAULT_AGE_HOURS,
+};
+use tergo::diskcleanup::{self, CleanupScan};
+use tergo::orphans::{self, OrphanCandidate, OrphanReport, OrphanScanOptions, OrphanShim, QuarantineItem};
 use tergo::sessions::{self, CliKind, SessionAction, SessionScan};
-use tergo::win::{self, Profile};
+use tergo::win::{self, Profile, RecycleBinInfo};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -104,9 +109,28 @@ fn now_label() -> String {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
     Clean,
+    Windows,
     Sessions,
     AppData,
     Quarantine,
+}
+
+#[derive(Clone, Debug)]
+struct WindowsInfo {
+    shader: CleanupScan,
+    system: CleanupScan,
+    recycle: RecycleBinInfo,
+    cleanmgr_p1_handlers: usize,
+    storage_sense: Option<bool>,
+    docker_ok: bool,
+}
+
+#[derive(Clone, Copy)]
+enum CleanmgrAction {
+    Gui,
+    SageSet,
+    SageRun,
+    AutoClean,
 }
 
 #[derive(Clone, Copy)]
@@ -220,10 +244,16 @@ enum ConfirmKind {
         bytes: u64,
     },
     QuarantineAppData {
-        paths: Vec<std::path::PathBuf>,
+        paths: Vec<PathBuf>,
         count: usize,
         bytes: u64,
         files: u64,
+    },
+    QuarantineQuestionable {
+        items: Vec<OrphanCandidate>,
+    },
+    QuarantineShims {
+        shims: Vec<OrphanShim>,
     },
     RestoreQuarantine {
         items: Vec<QuarantineItem>,
@@ -231,13 +261,34 @@ enum ConfirmKind {
     PurgeQuarantine {
         items: Vec<QuarantineItem>,
     },
+    Cleanmgr {
+        mode: CleanmgrAction,
+    },
+    EmptyRecycleBin {
+        bytes: u64,
+        items: u64,
+    },
+    CleanShaders,
+    CleanSystemDumps,
+    RunDism,
+    CleanDeliveryOpt,
+    DockerPrune,
 }
 
 struct TergoApp {
     profile: Profile,
     tab: Tab,
+    age_hours: u64,
     selected: [bool; 6],
+    clean_opts: CleanOptions,
+    orphan_opts: OrphanScanOptions,
+    show_dev_panel: bool,
+    show_clean_explain: bool,
+    show_protected_appdata: bool,
+    selected_questionable: HashSet<PathBuf>,
+    selected_quarantine: HashSet<(String, String)>,
     report: Option<ScanReport>,
+    windows_info: Option<WindowsInfo>,
     sessions: Option<SessionScan>,
     appdata: Option<OrphanReport>,
     quarantine: Vec<QuarantineItem>,
@@ -246,6 +297,71 @@ struct TergoApp {
     status: String,
     log: Vec<String>,
     confirm: Option<ConfirmDialog>,
+}
+
+fn scan_windows_info(admin: bool, age_hours: u64, workers: usize) -> WindowsInfo {
+    WindowsInfo {
+        shader: diskcleanup::shader_scan(age_hours, workers),
+        system: if admin {
+            diskcleanup::system_scan(age_hours, workers)
+        } else {
+            CleanupScan::default()
+        },
+        recycle: win::recycle_bin_info(),
+        cleanmgr_p1_handlers: diskcleanup::cleanmgr_profile_handler_count(1),
+        storage_sense: diskcleanup::storage_sense_enabled(),
+        docker_ok: diskcleanup::docker_available(),
+    }
+}
+
+fn age_label(hours: u64) -> String {
+    if hours.is_multiple_of(24) {
+        let days = hours / 24;
+        if days == 1 {
+            "24 ore".to_string()
+        } else {
+            format!("{days} giorni")
+        }
+    } else {
+        format!("{hours} ore")
+    }
+}
+
+fn effective_totals(report: &ScanReport, selected: &[bool; 6], opts: &CleanOptions) -> (u64, u64) {
+    let (mut bytes, mut files) = (0u64, 0u64);
+    for cat in CATS {
+        if !selected[cat.idx()] {
+            continue;
+        }
+        if cat == Cat::DevCache {
+            for target in DEV_TARGETS {
+                if opts.dev_targets[target.idx()] {
+                    let d = &report.dev_targets[target.idx()];
+                    bytes += d.eligible_bytes;
+                    files += d.eligible_files;
+                }
+            }
+        } else {
+            let sc = &report.cats[cat.idx()];
+            bytes += sc.eligible_bytes;
+            files += sc.eligible_files;
+        }
+    }
+    (bytes, files)
+}
+
+fn effective_dev_stats(report: &ScanReport, opts: &CleanOptions) -> (u64, u64, u64, u64) {
+    let (mut elig_b, mut elig_f, mut ro_b, mut ro_f) = (0u64, 0u64, 0u64, 0u64);
+    for target in DEV_TARGETS {
+        if opts.dev_targets[target.idx()] {
+            let d = &report.dev_targets[target.idx()];
+            elig_b += d.eligible_bytes;
+            elig_f += d.eligible_files;
+            ro_b += d.readonly_bytes;
+            ro_f += d.readonly_files;
+        }
+    }
+    (elig_b, elig_f, ro_b, ro_f)
 }
 
 impl TergoApp {
@@ -258,14 +374,23 @@ impl TergoApp {
         let mut app = TergoApp {
             profile,
             tab,
+            age_hours: DEFAULT_AGE_HOURS,
             selected,
+            clean_opts: CleanOptions::default(),
+            orphan_opts: OrphanScanOptions::default(),
+            show_dev_panel: true,
+            show_clean_explain: false,
+            show_protected_appdata: false,
+            selected_questionable: HashSet::new(),
+            selected_quarantine: HashSet::new(),
             report: None,
+            windows_info: None,
             sessions: None,
             appdata: None,
             quarantine: orphans::list_quarantine(),
             busy: false,
             busy_label: String::new(),
-            status: "Avvio: analisi in sola lettura di file, sessioni AI e residui AppData...".into(),
+            status: "Avvio: analisi in sola lettura di file, Windows, sessioni AI e residui AppData...".into(),
             log: Vec::new(),
             confirm: None,
         };
@@ -288,21 +413,38 @@ impl TergoApp {
         }
         self.busy = true;
         self.busy_label = "Analisi in corso (sola lettura)...".into();
-        self.status = "Analisi di file, sessioni AI e residui AppData...".into();
+        self.status = "Analisi di file, strumenti Windows, sessioni AI e residui AppData...".into();
         cx.notify();
         let admin = self.profile.admin;
         let workers = self.profile.workers;
+        let age_hours = self.age_hours;
+        let clean_opts = self.clean_opts.clone();
+        let orphan_opts = self.orphan_opts.clone();
         cx.spawn(async move |this, cx| {
             let work = cx.background_executor().spawn(async move {
-                let report = cleaner::scan_all(admin, DEFAULT_AGE_HOURS, workers);
+                let report = cleaner::scan_all_with_opts(admin, age_hours, workers, &clean_opts);
+                let windows_info = scan_windows_info(admin, age_hours, workers);
                 let sessions = sessions::scan_sessions();
-                let appdata = orphans::scan_orphans(DEFAULT_AGE_HOURS, workers);
+                let appdata = orphans::scan_orphans_with_opts(age_hours, workers, &orphan_opts);
                 let quarantine = orphans::list_quarantine();
-                (report, sessions, appdata, quarantine)
+                (report, windows_info, sessions, appdata, quarantine)
             });
-            let (report, sessions, appdata, quarantine) = work.await;
+            let (report, windows_info, sessions, appdata, quarantine) = work.await;
             let _ = this.update(cx, |app, cx| {
+                // Mantiene solo le selezioni ancora presenti.
+                let valid_q: HashSet<PathBuf> = appdata
+                    .questionable
+                    .iter()
+                    .map(|q| q.candidate.path.clone())
+                    .collect();
+                app.selected_questionable.retain(|p| valid_q.contains(p));
+                let valid_k: HashSet<(String, String)> = quarantine
+                    .iter()
+                    .map(|item| (item.batch.clone(), item.rel_dir.clone()))
+                    .collect();
+                app.selected_quarantine.retain(|k| valid_k.contains(k));
                 app.report = Some(report);
+                app.windows_info = Some(windows_info);
                 app.sessions = Some(sessions);
                 app.appdata = Some(appdata);
                 app.quarantine = quarantine;
@@ -319,7 +461,7 @@ impl TergoApp {
         let Some(report) = &self.report else {
             return;
         };
-        let (bytes, files) = cleaner::selected_totals(&report.cats, &self.selected);
+        let (bytes, files) = effective_totals(report, &self.selected, &self.clean_opts);
         if bytes == 0 && files == 0 {
             self.status =
                 "Niente da pulire nelle categorie selezionate (tutto recente, in uso o gia' pulito)."
@@ -328,7 +470,24 @@ impl TergoApp {
         }
         let mut cats = Vec::new();
         for cat in CATS {
-            if self.selected[cat.idx()] && report.cats[cat.idx()].eligible_files > 0 {
+            if !self.selected[cat.idx()] {
+                continue;
+            }
+            if cat == Cat::DevCache {
+                let (eb, ef, rb, rf) = effective_dev_stats(report, &self.clean_opts);
+                if ef > 0 {
+                    let ro = if rf > 0 {
+                        if self.clean_opts.unlock_readonly_devcache {
+                            format!(" — inclusi {rf} readonly ({})", human(rb))
+                        } else {
+                            format!(" — {rf} readonly saltati ({})", human(rb))
+                        }
+                    } else {
+                        String::new()
+                    };
+                    cats.push(format!("{} ({} in {} file{ro})", cat.title(), human(eb), fmt_int(ef)));
+                }
+            } else if report.cats[cat.idx()].eligible_files > 0 {
                 cats.push(format!(
                     "{} ({} in {} file)",
                     cat.title(),
@@ -338,15 +497,16 @@ impl TergoApp {
             }
         }
         let mut lines = vec![format!(
-            "Totale stimato: {} in {} file.",
+            "Totale stimato: {} in {} file (soglia {}).",
             human(bytes),
-            fmt_int(files)
+            fmt_int(files),
+            age_label(self.age_hours)
         )];
         lines.extend(cats.into_iter().map(|c| format!("- {c}")));
         self.confirm = Some(ConfirmDialog {
             title: "Pulisci le categorie selezionate?".into(),
             lines,
-            warning: "I file vengono eliminati definitivamente (non passano dal Cestino). File recenti, in uso o in sola lettura vengono saltati.".into(),
+            warning: "I file vengono eliminati definitivamente (non passano dal Cestino). File recenti o in uso vengono saltati.".into(),
             confirm_label: "Pulisci categorie".into(),
             kind: ConfirmKind::CleanCategories {
                 selected: self.selected,
@@ -453,14 +613,85 @@ impl TergoApp {
         });
     }
 
-    fn open_restore_confirm(&mut self) {
-        if self.quarantine.is_empty() {
+    fn open_questionable_confirm(&mut self) {
+        let Some(report) = &self.appdata else {
+            return;
+        };
+        let items: Vec<OrphanCandidate> = report
+            .questionable
+            .iter()
+            .filter(|q| self.selected_questionable.contains(&q.candidate.path))
+            .map(|q| q.candidate.clone())
+            .collect();
+        if items.is_empty() {
             return;
         }
-        let bytes: u64 = self.quarantine.iter().map(|i| i.bytes).sum();
-        let count = self.quarantine.len();
+        let bytes: u64 = items.iter().map(|c| c.bytes).sum();
+        let mut lines = vec![format!(
+            "{} elementi 'in forse' selezionati ({}).",
+            items.len(),
+            human(bytes)
+        )];
+        for c in items.iter().take(8) {
+            lines.push(format!("- {} ({})", c.display_path(), human(c.bytes)));
+        }
         self.confirm = Some(ConfirmDialog {
-            title: "Ripristinare tutta la quarantena?".into(),
+            title: "Spostare gli elementi 'in forse' in quarantena?".into(),
+            lines,
+            warning: "Vanno in %LOCALAPPDATA%\\Tergo\\Quarantena: potrai ripristinarli in qualsiasi momento dalla scheda Quarantena.".into(),
+            confirm_label: "Sposta in quarantena".into(),
+            kind: ConfirmKind::QuarantineQuestionable { items },
+        });
+    }
+
+    fn open_shims_confirm(&mut self) {
+        let Some(report) = &self.appdata else {
+            return;
+        };
+        if report.orphan_shims.is_empty() {
+            return;
+        }
+        let mut lines = vec![format!(
+            "{} shim .cmd/.bat con target mancante:",
+            report.orphan_shims.len()
+        )];
+        for shim in report.orphan_shims.iter().take(8) {
+            lines.push(format!("- {} ({})", shim.name, shim.path.display()));
+        }
+        self.confirm = Some(ConfirmDialog {
+            title: "Spostare gli shim orfani in quarantena?".into(),
+            lines,
+            warning: "Gli shim vengono spostati in quarantena (reversibile dalla scheda Quarantena).".into(),
+            confirm_label: "Sposta shim".into(),
+            kind: ConfirmKind::QuarantineShims {
+                shims: report.orphan_shims.clone(),
+            },
+        });
+    }
+
+    fn chosen_quarantine_items(&self) -> Vec<QuarantineItem> {
+        if self.selected_quarantine.is_empty() {
+            return Vec::new();
+        }
+        self.quarantine
+            .iter()
+            .filter(|i| {
+                self.selected_quarantine
+                    .contains(&(i.batch.clone(), i.rel_dir.clone()))
+            })
+            .cloned()
+            .collect()
+    }
+
+    fn open_restore_confirm(&mut self) {
+        let items = self.chosen_quarantine_items();
+        if items.is_empty() {
+            return;
+        }
+        let bytes: u64 = items.iter().map(|i| i.bytes).sum();
+        let count = items.len();
+        self.confirm = Some(ConfirmDialog {
+            title: "Ripristinare gli elementi selezionati?".into(),
             lines: vec![format!(
                 "{} elementi ({}).",
                 fmt_int(count as u64),
@@ -468,30 +699,27 @@ impl TergoApp {
             )],
             warning: "Gli elementi tornano nei percorsi originali; se un percorso esiste gia' viene saltato e segnalato.".into(),
             confirm_label: "Ripristina".into(),
-            kind: ConfirmKind::RestoreQuarantine {
-                items: self.quarantine.clone(),
-            },
+            kind: ConfirmKind::RestoreQuarantine { items },
         });
     }
 
     fn open_purge_confirm(&mut self) {
-        if self.quarantine.is_empty() {
+        let items = self.chosen_quarantine_items();
+        if items.is_empty() {
             return;
         }
-        let bytes: u64 = self.quarantine.iter().map(|i| i.bytes).sum();
-        let count = self.quarantine.len();
+        let bytes: u64 = items.iter().map(|i| i.bytes).sum();
+        let count = items.len();
         self.confirm = Some(ConfirmDialog {
-            title: "Eliminare definitivamente la quarantena?".into(),
+            title: "Eliminare definitivamente gli elementi selezionati?".into(),
             lines: vec![format!(
                 "{} elementi ({}).",
                 fmt_int(count as u64),
                 human(bytes)
             )],
-            warning: "ELIMINAZIONE DEFINITIVA: gli elementi in quarantena non saranno piu' recuperabili.".into(),
+            warning: "ELIMINAZIONE DEFINITIVA: gli elementi selezionati non saranno piu' recuperabili.".into(),
             confirm_label: "Elimina definitivamente".into(),
-            kind: ConfirmKind::PurgeQuarantine {
-                items: self.quarantine.clone(),
-            },
+            kind: ConfirmKind::PurgeQuarantine { items },
         });
     }
 
@@ -511,13 +739,15 @@ impl TergoApp {
             } => {
                 let admin = self.profile.admin;
                 let workers = self.profile.workers;
+                let age_hours = self.age_hours;
+                let opts = self.clean_opts.clone();
                 self.begin_busy(cx, "Pulizia categorie selezionate...");
                 cx.spawn(async move |this, cx| {
                     let work = cx.background_executor().spawn(async move {
                         let report =
-                            cleaner::clean_cats(&selected, admin, DEFAULT_AGE_HOURS, workers);
+                            cleaner::clean_cats_with_opts(&selected, admin, age_hours, workers, &opts);
                         let totals = cleaner::clean_totals(&report.cats, &selected);
-                        let rescan = cleaner::scan_all(admin, DEFAULT_AGE_HOURS, workers);
+                        let rescan = cleaner::scan_all_with_opts(admin, age_hours, workers, &opts);
                         (report, totals, rescan)
                     });
                     let (report, totals, rescan) = work.await;
@@ -617,10 +847,13 @@ impl TergoApp {
                 files,
             } => {
                 let workers = self.profile.workers;
+                let age_hours = self.age_hours;
+                let orphan_opts = self.orphan_opts.clone();
                 self.begin_busy(cx, "Spostamento residui AppData in quarantena...");
                 cx.spawn(async move |this, cx| {
                     let work = cx.background_executor().spawn(async move {
-                        let report = orphans::scan_orphans(DEFAULT_AGE_HOURS, workers);
+                        let report =
+                            orphans::scan_orphans_with_opts(age_hours, workers, &orphan_opts);
                         let chosen: Vec<_> = report
                             .candidates
                             .iter()
@@ -628,7 +861,8 @@ impl TergoApp {
                             .cloned()
                             .collect();
                         let result = orphans::quarantine_items(&chosen);
-                        let appdata = orphans::scan_orphans(DEFAULT_AGE_HOURS, workers);
+                        let appdata =
+                            orphans::scan_orphans_with_opts(age_hours, workers, &orphan_opts);
                         let quarantine = orphans::list_quarantine();
                         (result, appdata, quarantine)
                     });
@@ -654,18 +888,81 @@ impl TergoApp {
                 })
                 .detach();
             }
+            ConfirmKind::QuarantineQuestionable { items } => {
+                let workers = self.profile.workers;
+                let age_hours = self.age_hours;
+                let orphan_opts = self.orphan_opts.clone();
+                self.begin_busy(cx, "Spostamento voci 'in forse' in quarantena...");
+                cx.spawn(async move |this, cx| {
+                    let work = cx.background_executor().spawn(async move {
+                        let result = orphans::quarantine_items(&items);
+                        let appdata =
+                            orphans::scan_orphans_with_opts(age_hours, workers, &orphan_opts);
+                        let quarantine = orphans::list_quarantine();
+                        (result, appdata, quarantine)
+                    });
+                    let (result, appdata, quarantine) = work.await;
+                    let _ = this.update(cx, |app, cx| {
+                        app.selected_questionable.clear();
+                        app.appdata = Some(appdata);
+                        app.quarantine = quarantine;
+                        app.finish_busy("Voci 'in forse' spostate in quarantena.");
+                        app.push_log(format!(
+                            "In forse: {} spostati ({} file, {}); {} non spostati.",
+                            result.moved.len(),
+                            fmt_int(result.moved_files),
+                            human(result.moved_bytes),
+                            result.failed.len()
+                        ));
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+            ConfirmKind::QuarantineShims { shims } => {
+                let workers = self.profile.workers;
+                let age_hours = self.age_hours;
+                let orphan_opts = self.orphan_opts.clone();
+                self.begin_busy(cx, "Spostamento shim orfani in quarantena...");
+                cx.spawn(async move |this, cx| {
+                    let work = cx.background_executor().spawn(async move {
+                        let result = orphans::quarantine_shims(&shims);
+                        let appdata =
+                            orphans::scan_orphans_with_opts(age_hours, workers, &orphan_opts);
+                        let quarantine = orphans::list_quarantine();
+                        (result, appdata, quarantine)
+                    });
+                    let (result, appdata, quarantine) = work.await;
+                    let _ = this.update(cx, |app, cx| {
+                        app.appdata = Some(appdata);
+                        app.quarantine = quarantine;
+                        app.finish_busy("Shim orfani spostati in quarantena.");
+                        app.push_log(format!(
+                            "Shim orfani: {} spostati; {} non spostati.",
+                            result.moved.len(),
+                            result.failed.len()
+                        ));
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
             ConfirmKind::RestoreQuarantine { items } => {
                 let workers = self.profile.workers;
+                let age_hours = self.age_hours;
+                let orphan_opts = self.orphan_opts.clone();
                 self.begin_busy(cx, "Ripristino dalla quarantena...");
                 cx.spawn(async move |this, cx| {
                     let work = cx.background_executor().spawn(async move {
                         let result = orphans::restore_items(&items);
                         let quarantine = orphans::list_quarantine();
-                        let appdata = orphans::scan_orphans(DEFAULT_AGE_HOURS, workers);
+                        let appdata =
+                            orphans::scan_orphans_with_opts(age_hours, workers, &orphan_opts);
                         (result, quarantine, appdata)
                     });
                     let (result, quarantine, appdata) = work.await;
                     let _ = this.update(cx, |app, cx| {
+                        app.selected_quarantine.clear();
                         app.quarantine = quarantine;
                         app.appdata = Some(appdata);
                         app.finish_busy("Ripristino completato.");
@@ -694,6 +991,7 @@ impl TergoApp {
                     });
                     let (result, quarantine) = work.await;
                     let _ = this.update(cx, |app, cx| {
+                        app.selected_quarantine.clear();
                         app.quarantine = quarantine;
                         app.finish_busy("Quarantena eliminata.");
                         app.push_log(format!(
@@ -705,6 +1003,222 @@ impl TergoApp {
                         ));
                         for (label, reason) in result.failed.iter().take(3) {
                             app.push_log(format!("  non eliminato {label}: {reason}"));
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+            ConfirmKind::Cleanmgr { mode } => {
+                let admin = self.profile.admin;
+                let age_hours = self.age_hours;
+                let workers = self.profile.workers;
+                self.begin_busy(cx, "Pulizia disco di Windows (cleanmgr) in esecuzione...");
+                cx.spawn(async move |this, cx| {
+                    let work = cx.background_executor().spawn(async move {
+                        let res = match mode {
+                            CleanmgrAction::Gui => diskcleanup::launch_cleanmgr(),
+                            CleanmgrAction::SageSet => diskcleanup::launch_cleanmgr_sageset(1),
+                            CleanmgrAction::SageRun => diskcleanup::launch_cleanmgr_sagerun(1),
+                            CleanmgrAction::AutoClean => diskcleanup::launch_cleanmgr_autoclean(),
+                        };
+                        let info = scan_windows_info(admin, age_hours, workers);
+                        (res, info)
+                    });
+                    let (res, info) = work.await;
+                    let _ = this.update(cx, |app, cx| {
+                        app.windows_info = Some(info);
+                        match res {
+                            Ok(code) => {
+                                app.finish_busy("Pulizia disco di Windows terminata.");
+                                app.push_log(format!("cleanmgr terminato (codice {code})."));
+                            }
+                            Err(err) => {
+                                app.finish_busy("cleanmgr non avviato.");
+                                app.push_log(err);
+                            }
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+            ConfirmKind::EmptyRecycleBin { bytes, items } => {
+                let admin = self.profile.admin;
+                let age_hours = self.age_hours;
+                let workers = self.profile.workers;
+                self.begin_busy(cx, "Svuotamento Cestino...");
+                cx.spawn(async move |this, cx| {
+                    let work = cx.background_executor().spawn(async move {
+                        let res = win::empty_recycle_bin();
+                        let info = scan_windows_info(admin, age_hours, workers);
+                        (res, info)
+                    });
+                    let (res, info) = work.await;
+                    let _ = this.update(cx, |app, cx| {
+                        app.windows_info = Some(info);
+                        match res {
+                            Ok(()) => {
+                                app.finish_busy("Cestino svuotato.");
+                                app.push_log(format!(
+                                    "Cestino svuotato: {} ({} elementi).",
+                                    human(bytes),
+                                    fmt_int(items)
+                                ));
+                            }
+                            Err(hr) => {
+                                app.finish_busy("Errore Cestino.");
+                                app.push_log(format!("Svuotamento Cestino fallito (HRESULT 0x{hr:08X})."));
+                            }
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+            ConfirmKind::CleanShaders => {
+                let admin = self.profile.admin;
+                let age_hours = self.age_hours;
+                let workers = self.profile.workers;
+                self.begin_busy(cx, "Pulizia cache shader GPU...");
+                cx.spawn(async move |this, cx| {
+                    let work = cx.background_executor().spawn(async move {
+                        let clean = diskcleanup::clean_shaders(age_hours, workers);
+                        let info = scan_windows_info(admin, age_hours, workers);
+                        (clean, info)
+                    });
+                    let (clean, info) = work.await;
+                    let _ = this.update(cx, |app, cx| {
+                        app.windows_info = Some(info);
+                        app.finish_busy("Cache shader GPU pulita.");
+                        app.push_log(format!(
+                            "Shader cache GPU: {} file eliminati ({}), {} saltati/errori.",
+                            fmt_int(clean.files),
+                            human(clean.bytes),
+                            clean.locked + clean.readonly + clean.errors
+                        ));
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+            ConfirmKind::CleanSystemDumps => {
+                let admin = self.profile.admin;
+                let age_hours = self.age_hours;
+                let workers = self.profile.workers;
+                self.begin_busy(cx, "Pulizia dump sistema e WER macchina...");
+                cx.spawn(async move |this, cx| {
+                    let work = cx.background_executor().spawn(async move {
+                        let clean = diskcleanup::clean_system(age_hours, workers);
+                        let info = scan_windows_info(admin, age_hours, workers);
+                        (clean, info)
+                    });
+                    let (clean, info) = work.await;
+                    let _ = this.update(cx, |app, cx| {
+                        app.windows_info = Some(info);
+                        app.finish_busy("Dump sistema/WER puliti.");
+                        app.push_log(format!(
+                            "Dump sistema/WER: {} file eliminati ({}), {} saltati/errori.",
+                            fmt_int(clean.files),
+                            human(clean.bytes),
+                            clean.locked + clean.readonly + clean.errors
+                        ));
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+            ConfirmKind::RunDism => {
+                let admin = self.profile.admin;
+                let age_hours = self.age_hours;
+                let workers = self.profile.workers;
+                self.begin_busy(cx, "DISM Analyze + StartComponentCleanup (puo' richiedere minuti)...");
+                cx.spawn(async move |this, cx| {
+                    let work = cx.background_executor().spawn(async move {
+                        let r1 = diskcleanup::dism_analyze();
+                        let r2 = match &r1 {
+                            Ok(_) => diskcleanup::dism_start_cleanup(),
+                            Err(e) => Err(e.clone()),
+                        };
+                        let info = scan_windows_info(admin, age_hours, workers);
+                        (r1, r2, info)
+                    });
+                    let (r1, r2, info) = work.await;
+                    let _ = this.update(cx, |app, cx| {
+                        app.windows_info = Some(info);
+                        match (r1, r2) {
+                            (Ok(c1), Ok(c2)) => {
+                                app.finish_busy("DISM completato.");
+                                app.push_log(format!(
+                                    "DISM: Analyze codice {c1}, StartComponentCleanup codice {c2}."
+                                ));
+                            }
+                            (Err(e), _) | (_, Err(e)) => {
+                                app.finish_busy("Errore DISM.");
+                                app.push_log(e);
+                            }
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+            ConfirmKind::CleanDeliveryOpt => {
+                let admin = self.profile.admin;
+                let age_hours = self.age_hours;
+                let workers = self.profile.workers;
+                self.begin_busy(cx, "Pulizia cache Delivery Optimization...");
+                cx.spawn(async move |this, cx| {
+                    let work = cx.background_executor().spawn(async move {
+                        let res = diskcleanup::clean_delivery_optimization();
+                        let info = scan_windows_info(admin, age_hours, workers);
+                        (res, info)
+                    });
+                    let (res, info) = work.await;
+                    let _ = this.update(cx, |app, cx| {
+                        app.windows_info = Some(info);
+                        match res {
+                            Ok(code) => {
+                                app.finish_busy("Delivery Optimization completato.");
+                                app.push_log(format!(
+                                    "Delete-DeliveryOptimizationCache terminato (codice {code})."
+                                ));
+                            }
+                            Err(e) => {
+                                app.finish_busy("Errore Delivery Optimization.");
+                                app.push_log(e);
+                            }
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+            ConfirmKind::DockerPrune => {
+                let admin = self.profile.admin;
+                let age_hours = self.age_hours;
+                let workers = self.profile.workers;
+                self.begin_busy(cx, "Esecuzione docker system prune --force...");
+                cx.spawn(async move |this, cx| {
+                    let work = cx.background_executor().spawn(async move {
+                        let res = diskcleanup::docker_system_prune();
+                        let info = scan_windows_info(admin, age_hours, workers);
+                        (res, info)
+                    });
+                    let (res, info) = work.await;
+                    let _ = this.update(cx, |app, cx| {
+                        app.windows_info = Some(info);
+                        match res {
+                            Ok(code) => {
+                                app.finish_busy("Docker prune completato.");
+                                app.push_log(format!(
+                                    "docker system prune --force terminato (codice {code})."
+                                ));
+                            }
+                            Err(e) => {
+                                app.finish_busy("Errore Docker prune.");
+                                app.push_log(e);
+                            }
                         }
                         cx.notify();
                     });
@@ -750,6 +1264,22 @@ impl TergoApp {
         if self.busy {
             right.push(
                 pill(self.busy_label.clone(), AMBER, AMBER_DARK).into_any_element(),
+            );
+        }
+        if !self.profile.admin {
+            right.push(
+                button("btn-header-elevate", "Riavvia admin (UAC)", ButtonKind::Ghost)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let param = format!("--tab={}", tab_id(this.tab));
+                        match win::relaunch_elevated_with(&param) {
+                            Ok(()) => cx.quit(),
+                            Err(code) => {
+                                this.status = format!("Elevazione annullata o non riuscita (codice {code}).");
+                                cx.notify();
+                            }
+                        }
+                    }))
+                    .into_any_element(),
             );
         }
         right.push(
@@ -808,6 +1338,7 @@ impl TergoApp {
             .unwrap_or(0);
         let tabs = [
             (Tab::Clean, "Pulizia sicura".to_string()),
+            (Tab::Windows, "Pulizia Windows".to_string()),
             (Tab::Sessions, format!("Sessioni AI · {session_count}")),
             (Tab::AppData, format!("Residui AppData · {appdata_count}")),
             (
@@ -869,7 +1400,7 @@ impl TergoApp {
                 )
                 .into_any_element();
         };
-        let (sel_bytes, sel_files) = cleaner::selected_totals(&report.cats, &self.selected);
+        let (sel_bytes, sel_files) = effective_totals(report, &self.selected, &self.clean_opts);
         let can_clean = !self.busy && (sel_bytes > 0 || sel_files > 0);
         let clean_label = format!("Pulisci selezionate ({})", human(sel_bytes));
         let clean_button: AnyElement = if can_clean {
@@ -885,6 +1416,32 @@ impl TergoApp {
         } else {
             disabled_button("btn-clean-categories", clean_label).into_any_element()
         };
+
+        let mut age_pills: Vec<AnyElement> = Vec::new();
+        for hours in [24u64, 72, 168, 336, 720] {
+            let active = self.age_hours == hours;
+            age_pills.push(
+                div()
+                    .id(SharedString::from(format!("age-{hours}")))
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .bg(if active { rgb(ACCENT) } else { rgb(PANEL_2) })
+                    .text_color(if active { rgb(0xffffff) } else { rgb(MUTED) })
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if this.busy || this.age_hours == hours {
+                            return;
+                        }
+                        this.age_hours = hours;
+                        this.start_scan(cx);
+                    }))
+                    .child(age_label(hours))
+                    .into_any_element(),
+            );
+        }
 
         let mut top_children: Vec<AnyElement> = Vec::new();
         top_children.push(
@@ -905,13 +1462,16 @@ impl TergoApp {
                         )
                         .child(
                             div()
-                                .text_sm()
-                                .text_color(rgb(MUTED))
-                                .child(format!(
-                                    "Soglia: file piu' vecchi di {} giorni ({} ore). Le categorie opzionali non sono mai selezionate di default.",
-                                    DEFAULT_AGE_HOURS / 24,
-                                    DEFAULT_AGE_HOURS
-                                )),
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(MUTED))
+                                        .child("Soglia eta':"),
+                                )
+                                .children(age_pills),
                         ),
                 )
                 .child(
@@ -976,7 +1536,7 @@ impl TergoApp {
                             div()
                                 .text_xs()
                                 .text_color(rgb(MUTED))
-                                .child("I file in uso, recenti o in sola lettura vengono saltati."),
+                                .child("Le categorie opzionali non sono mai attive di default."),
                         ),
                 )
                 .child(clean_button)
@@ -984,10 +1544,16 @@ impl TergoApp {
         );
         let top_card = card().children(top_children);
 
+        let (dev_eb, dev_ef, dev_rb, dev_rf) = effective_dev_stats(report, &self.clean_opts);
         let mut rows: Vec<AnyElement> = Vec::new();
         for cat in CATS {
             let idx = cat.idx();
             let sc = &report.cats[idx];
+            let (eb, ef, rb, rf) = if cat == Cat::DevCache {
+                (dev_eb, dev_ef, dev_rb, dev_rf)
+            } else {
+                (sc.eligible_bytes, sc.eligible_files, sc.readonly_bytes, sc.readonly_files)
+            };
             let is_selected = self.selected[idx];
             let safe = matches!(cat.safety(), Safety::Safe);
             let (kind_label, kind_fg, kind_bg) = if safe {
@@ -995,12 +1561,21 @@ impl TergoApp {
             } else {
                 ("opzionale", AMBER, AMBER_DARK)
             };
-            let stats = if sc.eligible_files > 0 {
-                format!("{} · {} file", human(sc.eligible_bytes), fmt_int(sc.eligible_files))
+            let stats = if ef > 0 {
+                format!("{} · {} file", human(eb), fmt_int(ef))
             } else {
                 "nessun file idoneo".to_string()
             };
-            let protected = if sc.protected_files > 0 {
+            let protected = if rf > 0 && sc.protected_files > 0 {
+                format!(
+                    "{} protetti · {} readonly ({})",
+                    fmt_int(sc.protected_files),
+                    fmt_int(rf),
+                    human(rb)
+                )
+            } else if rf > 0 {
+                format!("{} readonly ({})", fmt_int(rf), human(rb))
+            } else if sc.protected_files > 0 {
                 format!(
                     "{} protetti ({})",
                     fmt_int(sc.protected_files),
@@ -1042,11 +1617,11 @@ impl TergoApp {
                         .w(px(16.))
                         .text_sm()
                         .text_color(rgb(MUTED))
-                        .child(format!("{idx}")),
+                        .child(format!("{}", idx + 1)),
                 )
                 .child(
                     div()
-                        .w(px(172.))
+                        .w(px(180.))
                         .text_sm()
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(cat.title()),
@@ -1056,7 +1631,7 @@ impl TergoApp {
                     div()
                         .flex_1()
                         .min_w(px(0.))
-                        .text_sm()
+                        .text_xs()
                         .text_color(rgb(MUTED))
                         .child(cat.description()),
                 )
@@ -1070,7 +1645,7 @@ impl TergoApp {
                             div()
                                 .text_sm()
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(if sc.eligible_files > 0 { rgb(TEXT) } else { rgb(MUTED) })
+                                .text_color(if ef > 0 { rgb(TEXT) } else { rgb(MUTED) })
                                 .child(stats),
                         )
                         .children(if protected.is_empty() {
@@ -1087,12 +1662,689 @@ impl TergoApp {
             rows.push(row.into_any_element());
         }
 
+        // Pannello sottovoci devcache + toggle readonly opt-in.
+        let mut dev_card = card().child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    button(
+                        "btn-toggle-dev-panel",
+                        if self.show_dev_panel {
+                            "Nascondi sottovoci devcache"
+                        } else {
+                            "Mostra sottovoci devcache"
+                        },
+                        ButtonKind::Ghost,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.show_dev_panel = !this.show_dev_panel;
+                        cx.notify();
+                    })),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            button("btn-dev-default", "Solo default", ButtonKind::Ghost).on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    if this.busy {
+                                        return;
+                                    }
+                                    this.clean_opts.dev_targets = cleaner::default_dev_selection();
+                                    cx.notify();
+                                }),
+                            ),
+                        )
+                        .child(
+                            button("btn-dev-all", "Tutte devcache", ButtonKind::Ghost).on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    if this.busy {
+                                        return;
+                                    }
+                                    this.clean_opts.dev_targets = cleaner::all_dev_selection();
+                                    cx.notify();
+                                }),
+                            ),
+                        )
+                        .child(
+                            button(
+                                "btn-dev-ro",
+                                if self.clean_opts.unlock_readonly_devcache {
+                                    "[x] Sblocca readonly devcache"
+                                } else {
+                                    "[ ] Sblocca readonly devcache"
+                                },
+                                ButtonKind::Ghost,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if this.busy {
+                                    return;
+                                }
+                                this.clean_opts.unlock_readonly_devcache =
+                                    !this.clean_opts.unlock_readonly_devcache;
+                                cx.notify();
+                            })),
+                        ),
+                ),
+        );
+        if self.show_dev_panel {
+            for target in DEV_TARGETS {
+                let d = &report.dev_targets[target.idx()];
+                let on = self.clean_opts.dev_targets[target.idx()];
+                let tid = target.idx();
+                let size_text = if d.present {
+                    if d.readonly_files > 0 {
+                        format!(
+                            "{} · {} file ({} ro)",
+                            human(d.eligible_bytes),
+                            fmt_int(d.eligible_files),
+                            fmt_int(d.readonly_files)
+                        )
+                    } else {
+                        format!("{} · {} file", human(d.eligible_bytes), fmt_int(d.eligible_files))
+                    }
+                } else {
+                    "assente".to_string()
+                };
+                dev_card = dev_card.child(
+                    div()
+                        .id(SharedString::from(format!("dev-row-{tid}")))
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .px_3()
+                        .py_1()
+                        .rounded_md()
+                        .bg(if on { rgb(0x1b2a42) } else { rgb(PANEL_2) })
+                        .border_1()
+                        .border_color(if on { rgb(ACCENT) } else { rgb(BORDER) })
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if this.busy {
+                                return;
+                            }
+                            this.clean_opts.dev_targets[tid] = !this.clean_opts.dev_targets[tid];
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .w(px(22.))
+                                .text_xs()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(if on { rgb(GREEN) } else { rgb(MUTED) })
+                                .child(if on { "[x]" } else { "[ ]" }),
+                        )
+                        .child(
+                            div()
+                                .w(px(170.))
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(target.label()),
+                        )
+                        .child(pill(
+                            if target.default_selected() { "default" } else { "opt-in" },
+                            if target.default_selected() { GREEN } else { AMBER },
+                            if target.default_selected() { GREEN_DARK } else { AMBER_DARK },
+                        ))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .text_xs()
+                                .text_color(rgb(MUTED))
+                                .child(target.description()),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(if d.eligible_files > 0 { rgb(TEXT) } else { rgb(MUTED) })
+                                .child(size_text),
+                        ),
+                );
+            }
+        }
+
+        // Diagnostica: radici saltate e note.
+        let mut explain_card = card().child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(row_label(format!(
+                    "Diagnostica: perche' file/radici sono protetti ({} radici saltate)",
+                    report.skipped_roots.len()
+                )))
+                .child(
+                    button(
+                        "btn-toggle-clean-explain",
+                        if self.show_clean_explain { "Nascondi" } else { "Mostra" },
+                        ButtonKind::Ghost,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.show_clean_explain = !this.show_clean_explain;
+                        cx.notify();
+                    })),
+                ),
+        );
+        if self.show_clean_explain {
+            for skipped in &report.skipped_roots {
+                explain_card = explain_card.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .child(pill(skipped.cat.key(), AMBER, AMBER_DARK))
+                        .child(
+                            div()
+                                .w(px(190.))
+                                .text_xs()
+                                .text_color(rgb(TEXT))
+                                .child(skipped.label.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_xs()
+                                .text_color(rgb(MUTED))
+                                .child(skipped.reason.clone()),
+                        ),
+                );
+            }
+            for cat in CATS {
+                for note in &report.notes[cat.idx()] {
+                    explain_card = explain_card.child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .child(format!("[{}] {}", cat.key(), note)),
+                    );
+                }
+            }
+        }
+
         div()
             .flex()
             .flex_col()
             .gap_4()
             .child(top_card)
             .child(card().child(row_label("Categorie")).children(rows))
+            .child(dev_card)
+            .child(explain_card)
+            .into_any_element()
+    }
+
+    fn render_windows_tab(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(info) = &self.windows_info else {
+            return card()
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(rgb(MUTED))
+                        .child("Analisi strumenti Windows in corso..."),
+                )
+                .into_any_element();
+        };
+        let admin = self.profile.admin;
+        let busy = self.busy;
+
+        let (ss_text, ss_fg, ss_bg) = match info.storage_sense {
+            Some(true) => ("attivo", GREEN, GREEN_DARK),
+            Some(false) => ("spento", AMBER, AMBER_DARK),
+            None => ("non disponibile", MUTED, PANEL_2),
+        };
+        let storage_card = card()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_lg()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("Sensore memoria (Storage Sense)"),
+                            )
+                            .child(pill(ss_text, ss_fg, ss_bg)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                button("btn-open-ss", "Apri Sensore memoria", ButtonKind::Primary)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Err(err) = diskcleanup::open_storage_sense_settings()
+                                        {
+                                            this.push_log(err);
+                                        } else {
+                                            this.status = "Aperte Impostazioni > Sensore memoria.".into();
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                button(
+                                    "btn-open-storage",
+                                    "Apri Archiviazione",
+                                    ButtonKind::Ghost,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let Err(err) = diskcleanup::open_storage_settings() {
+                                        this.push_log(err);
+                                    } else {
+                                        this.status = "Aperte Impostazioni > Archiviazione.".into();
+                                    }
+                                    cx.notify();
+                                })),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .child("Windows non espone un comando CLI pubblico per eseguire Sensore memoria 'adesso': attivalo in Impostazioni per pulire automaticamente temporanei e Cestino in background."),
+            );
+
+        let p1_ok = info.cleanmgr_p1_handlers > 0;
+        let cleanmgr_card = card()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_lg()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("Pulizia disco di Windows (cleanmgr)"),
+                            )
+                            .child(if p1_ok {
+                                pill(
+                                    format!("profilo 1: {} voci", info.cleanmgr_p1_handlers),
+                                    GREEN,
+                                    GREEN_DARK,
+                                )
+                            } else {
+                                pill("profilo 1 non configurato", AMBER, AMBER_DARK)
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .child("Usa gli handler Microsoft ufficiali (Windows Update Cleanup, Windows.old, driver, anteprime). Con /sageset:1 scegli le caselle una sola volta, poi /sagerun:1 le ripete in silenzio."),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(if !busy {
+                        button("btn-cm-gui", "Avvia cleanmgr /d", ButtonKind::Primary)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.confirm = Some(ConfirmDialog {
+                                    title: "Avviare Pulizia disco di Windows?".into(),
+                                    lines: vec!["Apre la finestra ufficiale Microsoft cleanmgr /d.".into()],
+                                    warning: "Chiudi la finestra Microsoft al termine per sbloccare Tergo.".into(),
+                                    confirm_label: "Avvia cleanmgr".into(),
+                                    kind: ConfirmKind::Cleanmgr { mode: CleanmgrAction::Gui },
+                                });
+                                cx.notify();
+                            }))
+                            .into_any_element()
+                    } else {
+                        disabled_button("btn-cm-gui", "Avvia cleanmgr /d").into_any_element()
+                    })
+                    .child(if !busy {
+                        button("btn-cm-sageset", "Configura /sageset:1", ButtonKind::Ghost)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.confirm = Some(ConfirmDialog {
+                                    title: "Configurare cleanmgr /sageset:1?".into(),
+                                    lines: vec!["Windows salva le voci scelte nel proprio registro (Tergo non lo tocca).".into()],
+                                    warning: "Chiudi la finestra Microsoft dopo aver confermato le caselle.".into(),
+                                    confirm_label: "Apri sageset:1".into(),
+                                    kind: ConfirmKind::Cleanmgr { mode: CleanmgrAction::SageSet },
+                                });
+                                cx.notify();
+                            }))
+                            .into_any_element()
+                    } else {
+                        disabled_button("btn-cm-sageset", "Configura /sageset:1").into_any_element()
+                    })
+                    .child(if !busy && p1_ok {
+                        button("btn-cm-sagerun", "Esegui /sagerun:1", ButtonKind::Ghost)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.confirm = Some(ConfirmDialog {
+                                    title: "Eseguire cleanmgr /sagerun:1?".into(),
+                                    lines: vec!["Esegue in silenzio il profilo salvato su tutte le unita'.".into()],
+                                    warning: "Le voci selezionate nel profilo 1 verranno eliminate definitivamente.".into(),
+                                    confirm_label: "Esegui sagerun:1".into(),
+                                    kind: ConfirmKind::Cleanmgr { mode: CleanmgrAction::SageRun },
+                                });
+                                cx.notify();
+                            }))
+                            .into_any_element()
+                    } else {
+                        disabled_button("btn-cm-sagerun", "Esegui /sagerun:1").into_any_element()
+                    })
+                    .child(if !busy {
+                        button("btn-cm-auto", "/autoclean upgrade", ButtonKind::Ghost)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.confirm = Some(ConfirmDialog {
+                                    title: "Eseguire cleanmgr /autoclean?".into(),
+                                    lines: vec!["Rimuove i file residui lasciati da upgrade precedenti di Windows.".into()],
+                                    warning: "Operazione eseguita dallo strumento ufficiale Microsoft.".into(),
+                                    confirm_label: "Esegui autoclean".into(),
+                                    kind: ConfirmKind::Cleanmgr { mode: CleanmgrAction::AutoClean },
+                                });
+                                cx.notify();
+                            }))
+                            .into_any_element()
+                    } else {
+                        disabled_button("btn-cm-auto", "/autoclean upgrade").into_any_element()
+                    }),
+            );
+
+        let recycle_bytes = info.recycle.bytes;
+        let recycle_items = info.recycle.items;
+        let shader_bytes = info.shader.bytes;
+        let shader_files = info.shader.files;
+        let sys_bytes = info.system.bytes;
+        let sys_files = info.system.files;
+
+        let tools_card = card()
+            .child(row_label("Altre pulizie ufficiali"))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px_3()
+                    .py_2()
+                    .rounded_md()
+                    .bg(rgb(PANEL_2))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Cestino"))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(MUTED))
+                                    .child(format!(
+                                        "{} · {} elementi su tutte le unita' fisse",
+                                        human(recycle_bytes),
+                                        fmt_int(recycle_items)
+                                    )),
+                            ),
+                    )
+                    .child(if !busy && recycle_items > 0 {
+                        button("btn-empty-rb", "Svuota Cestino", ButtonKind::Danger)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.confirm = Some(ConfirmDialog {
+                                    title: "Svuotare il Cestino?".into(),
+                                    lines: vec![format!(
+                                        "{} in {} elementi.",
+                                        human(recycle_bytes),
+                                        fmt_int(recycle_items)
+                                    )],
+                                    warning: "ELIMINAZIONE DEFINITIVA su tutte le unita' fisse.".into(),
+                                    confirm_label: "Svuota Cestino".into(),
+                                    kind: ConfirmKind::EmptyRecycleBin {
+                                        bytes: recycle_bytes,
+                                        items: recycle_items,
+                                    },
+                                });
+                                cx.notify();
+                            }))
+                            .into_any_element()
+                    } else {
+                        disabled_button("btn-empty-rb", "Svuota Cestino").into_any_element()
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px_3()
+                    .py_2()
+                    .rounded_md()
+                    .bg(rgb(PANEL_2))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Cache shader GPU"))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(MUTED))
+                                    .child(format!(
+                                        "D3DSCache, NVIDIA, AMD, Intel · {} · {} file oltre {}",
+                                        human(shader_bytes),
+                                        fmt_int(shader_files),
+                                        age_label(self.age_hours)
+                                    )),
+                            ),
+                    )
+                    .child(if !busy && shader_files > 0 {
+                        button("btn-clean-shaders", "Pulisci shader", ButtonKind::Primary)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.confirm = Some(ConfirmDialog {
+                                    title: "Pulire la cache shader GPU?".into(),
+                                    lines: vec![format!("{} in {} file.", human(shader_bytes), fmt_int(shader_files))],
+                                    warning: "Le shader verranno ricompilate dai driver quando necessario.".into(),
+                                    confirm_label: "Pulisci shader".into(),
+                                    kind: ConfirmKind::CleanShaders,
+                                });
+                                cx.notify();
+                            }))
+                            .into_any_element()
+                    } else {
+                        disabled_button("btn-clean-shaders", "Pulisci shader").into_any_element()
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px_3()
+                    .py_2()
+                    .rounded_md()
+                    .bg(rgb(PANEL_2))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Dump sistema + WER macchina"))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(MUTED))
+                                    .child(if admin {
+                                        format!("{} · {} file (Minidump, LiveKernelReports, MEMORY.DMP, WER)", human(sys_bytes), fmt_int(sys_files))
+                                    } else {
+                                        "Richiede amministratore (usa 'Riavvia admin (UAC)' in alto).".into()
+                                    }),
+                            ),
+                    )
+                    .child(if !busy && admin && sys_files > 0 {
+                        button("btn-clean-sysdump", "Pulisci dump", ButtonKind::Primary)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.confirm = Some(ConfirmDialog {
+                                    title: "Pulire dump sistema e WER macchina?".into(),
+                                    lines: vec![format!("{} in {} file.", human(sys_bytes), fmt_int(sys_files))],
+                                    warning: "Usa il motore sicuro (soglia eta', file in uso saltati).".into(),
+                                    confirm_label: "Pulisci dump".into(),
+                                    kind: ConfirmKind::CleanSystemDumps,
+                                });
+                                cx.notify();
+                            }))
+                            .into_any_element()
+                    } else {
+                        disabled_button("btn-clean-sysdump", "Pulisci dump").into_any_element()
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px_3()
+                    .py_2()
+                    .rounded_md()
+                    .bg(rgb(PANEL_2))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("DISM (Component Store / WinSxS)"))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(MUTED))
+                                    .child(if admin {
+                                        "AnalyzeComponentStore + StartComponentCleanup (mai /ResetBase)."
+                                    } else {
+                                        "Richiede amministratore."
+                                    }),
+                            ),
+                    )
+                    .child(if !busy && admin {
+                        button("btn-run-dism", "Esegui DISM", ButtonKind::Ghost)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.confirm = Some(ConfirmDialog {
+                                    title: "Eseguire DISM Component Store cleanup?".into(),
+                                    lines: vec![
+                                        "Esegue AnalyzeComponentStore e poi StartComponentCleanup.".into(),
+                                        "NON usa /ResetBase: gli update restano disinstallabili.".into(),
+                                    ],
+                                    warning: "Puo' richiedere diversi minuti.".into(),
+                                    confirm_label: "Avvia DISM".into(),
+                                    kind: ConfirmKind::RunDism,
+                                });
+                                cx.notify();
+                            }))
+                            .into_any_element()
+                    } else {
+                        disabled_button("btn-run-dism", "Esegui DISM").into_any_element()
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px_3()
+                    .py_2()
+                    .rounded_md()
+                    .bg(rgb(PANEL_2))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Delivery Optimization"))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(MUTED))
+                                    .child(if admin {
+                                        "Delete-DeliveryOptimizationCache -Force (i file pinned restano)."
+                                    } else {
+                                        "Richiede amministratore."
+                                    }),
+                            ),
+                    )
+                    .child(if !busy && admin {
+                        button("btn-clean-do", "Pulisci DO", ButtonKind::Ghost)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.confirm = Some(ConfirmDialog {
+                                    title: "Svuotare la cache Delivery Optimization?".into(),
+                                    lines: vec!["Usa il cmdlet Microsoft ufficiale Delete-DeliveryOptimizationCache -Force.".into()],
+                                    warning: "I file pinned restano; quelli non pinned vengono eliminati definitivamente.".into(),
+                                    confirm_label: "Svuota DO".into(),
+                                    kind: ConfirmKind::CleanDeliveryOpt,
+                                });
+                                cx.notify();
+                            }))
+                            .into_any_element()
+                    } else {
+                        disabled_button("btn-clean-do", "Pulisci DO").into_any_element()
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px_3()
+                    .py_2()
+                    .rounded_md()
+                    .bg(rgb(PANEL_2))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Docker prune"))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(MUTED))
+                                    .child(if info.docker_ok {
+                                        "docker system prune --force (MAI -a, MAI --volumes)."
+                                    } else {
+                                        "Docker non attivo o non installato."
+                                    }),
+                            ),
+                    )
+                    .child(if !busy && info.docker_ok {
+                        button("btn-docker-prune", "Docker prune", ButtonKind::Ghost)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.confirm = Some(ConfirmDialog {
+                                    title: "Eseguire docker system prune --force?".into(),
+                                    lines: vec![
+                                        "Rimuove container fermati, reti non usate, immagini dangling e build cache.".into(),
+                                        "NON usa -a e NON usa --volumes.".into(),
+                                    ],
+                                    warning: "I container fermati verranno eliminati definitivamente.".into(),
+                                    confirm_label: "Esegui prune".into(),
+                                    kind: ConfirmKind::DockerPrune,
+                                });
+                                cx.notify();
+                            }))
+                            .into_any_element()
+                    } else {
+                        disabled_button("btn-docker-prune", "Docker prune").into_any_element()
+                    }),
+            );
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(storage_card)
+            .child(cleanmgr_card)
+            .child(tools_card)
             .into_any_element()
     }
 
@@ -1616,20 +2868,50 @@ impl TergoApp {
             }
             content.push(list.into_any_element());
         }
-        if !report.questionable.is_empty() {
+        if !report.questionable.is_empty() || self.orphan_opts.include_recent_questionable {
+            let sel_q = self.selected_questionable.len();
             let mut rows: Vec<AnyElement> = Vec::new();
-            for item in report.questionable.iter().take(20) {
+            for (qi, item) in report.questionable.iter().take(30).enumerate() {
+                let path = item.candidate.path.clone();
+                let is_sel = self.selected_questionable.contains(&path);
                 rows.push(
                     div()
+                        .id(SharedString::from(format!("q-item-{qi}")))
                         .flex()
                         .items_start()
                         .gap_3()
+                        .px_3()
+                        .py_2()
+                        .rounded_md()
+                        .bg(if is_sel { rgb(0x1b2a42) } else { rgb(PANEL_2) })
+                        .border_1()
+                        .border_color(if is_sel { rgb(ACCENT) } else { rgb(BORDER) })
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if this.busy {
+                                return;
+                            }
+                            if this.selected_questionable.contains(&path) {
+                                this.selected_questionable.remove(&path);
+                            } else {
+                                this.selected_questionable.insert(path.clone());
+                            }
+                            cx.notify();
+                        }))
                         .child(
                             div()
-                                .w(px(230.))
+                                .w(px(22.))
+                                .text_xs()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(if is_sel { rgb(GREEN) } else { rgb(MUTED) })
+                                .child(if is_sel { "[x]" } else { "[ ]" }),
+                        )
+                        .child(
+                            div()
+                                .w(px(210.))
                                 .text_xs()
                                 .text_color(rgb(TEXT))
-                                .child(clip(&item.candidate.display_path(), 38)),
+                                .child(clip(&item.candidate.display_path(), 36)),
                         )
                         .child(
                             div()
@@ -1651,20 +2933,161 @@ impl TergoApp {
             }
             content.push(
                 card()
-                    .child(row_label(format!(
-                        "In forse — mai toccate automaticamente ({})",
-                        report.questionable.len()
-                    )))
                     .child(
                         div()
-                            .text_xs()
-                            .text_color(rgb(MUTED))
-                            .child("Per decidere una per una usa la pulizia completa guidata nella console: tergo --full."),
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(row_label(format!(
+                                "In forse — mai toccate automaticamente ({})",
+                                report.questionable.len()
+                            )))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        button(
+                                            "btn-q-recent",
+                                            if self.orphan_opts.include_recent_questionable {
+                                                "[x] Soglia 30g"
+                                            } else {
+                                                "[ ] Soglia 30g"
+                                            },
+                                            ButtonKind::Ghost,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            if this.busy {
+                                                return;
+                                            }
+                                            this.orphan_opts.include_recent_questionable =
+                                                !this.orphan_opts.include_recent_questionable;
+                                            this.start_scan(cx);
+                                        })),
+                                    )
+                                    .child(if !self.busy && sel_q > 0 {
+                                        button(
+                                            "btn-q-move",
+                                            format!("Quarantena scelte ({sel_q})"),
+                                            ButtonKind::Primary,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.open_questionable_confirm();
+                                            cx.notify();
+                                        }))
+                                        .into_any_element()
+                                    } else {
+                                        disabled_button("btn-q-move", format!("Quarantena scelte ({sel_q})"))
+                                            .into_any_element()
+                                    }),
+                            ),
                     )
                     .children(rows)
                     .into_any_element(),
             );
         }
+        if !report.orphan_shims.is_empty() {
+            let shim_count = report.orphan_shims.len();
+            let mut shim_rows: Vec<AnyElement> = Vec::new();
+            for shim in report.orphan_shims.iter().take(20) {
+                shim_rows.push(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .px_3()
+                        .py_1()
+                        .rounded_md()
+                        .bg(rgb(PANEL_2))
+                        .child(div().w(px(180.)).text_xs().text_color(rgb(TEXT)).child(shim.name.clone()))
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_xs()
+                                .text_color(rgb(MUTED))
+                                .child(clip_left(&shim.path.display().to_string(), 70)),
+                        )
+                        .into_any_element(),
+                );
+            }
+            content.push(
+                card()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(row_label(format!("Shim .cmd/.bat orfani ({shim_count})")))
+                            .child(if !self.busy {
+                                button("btn-q-shims", "Sposta shim in quarantena", ButtonKind::Ghost)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.open_shims_confirm();
+                                        cx.notify();
+                                    }))
+                                    .into_any_element()
+                            } else {
+                                disabled_button("btn-q-shims", "Sposta shim in quarantena").into_any_element()
+                            }),
+                    )
+                    .children(shim_rows)
+                    .into_any_element(),
+            );
+        }
+        let mut prot_card = card().child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(row_label(format!(
+                    "Cartelle protette / escluse — perche' ({})",
+                    report.skipped.len()
+                )))
+                .child(
+                    button(
+                        "btn-toggle-appdata-prot",
+                        if self.show_protected_appdata { "Nascondi" } else { "Mostra" },
+                        ButtonKind::Ghost,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.show_protected_appdata = !this.show_protected_appdata;
+                        cx.notify();
+                    })),
+                ),
+        );
+        if self.show_protected_appdata {
+            for item in report.skipped.iter().take(120) {
+                prot_card = prot_card.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .child(
+                            div()
+                                .w(px(260.))
+                                .text_xs()
+                                .text_color(rgb(TEXT))
+                                .child(clip(&item.display_path(), 42)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_xs()
+                                .text_color(rgb(MUTED))
+                                .child(item.reason.clone()),
+                        ),
+                );
+            }
+            if report.skipped.len() > 120 {
+                prot_card = prot_card.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(MUTED))
+                        .child(format!("... e altre {} cartelle (usa 'tergo --explain' per l'elenco completo)", report.skipped.len() - 120)),
+                );
+            }
+        }
+        content.push(prot_card.into_any_element());
         if !report.notes.is_empty() {
             let notes: Vec<AnyElement> = report
                 .notes
@@ -1691,56 +3114,73 @@ impl TergoApp {
         let bytes: u64 = self.quarantine.iter().map(|i| i.bytes).sum();
         let files: u64 = self.quarantine.iter().map(|i| i.files).sum();
         let count = self.quarantine.len();
-        let can_act = !self.busy && count > 0;
-        let q_buttons: AnyElement = if can_act {
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(
-                    button(
-                        "btn-restore-quarantine",
-                        "Ripristina tutti",
-                        ButtonKind::Ghost,
-                    )
+        let sel_count = self.selected_quarantine.len();
+        let can_act = !self.busy && sel_count > 0;
+        let q_buttons: AnyElement = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(if !self.busy && count > 0 {
+                button("btn-q-all", "Tutti", ButtonKind::Ghost)
                     .on_click(cx.listener(|this, _, _, cx| {
-                        if this.busy {
-                            return;
-                        }
-                        this.open_restore_confirm();
+                        this.selected_quarantine = this
+                            .quarantine
+                            .iter()
+                            .map(|i| (i.batch.clone(), i.rel_dir.clone()))
+                            .collect();
                         cx.notify();
-                    })),
-                )
-                .child(
-                    button(
-                        "btn-purge-quarantine",
-                        "Elimina definitivamente",
-                        ButtonKind::Danger,
-                    )
+                    }))
+                    .into_any_element()
+            } else {
+                disabled_button("btn-q-all", "Tutti").into_any_element()
+            })
+            .child(if !self.busy && sel_count > 0 {
+                button("btn-q-none", "Nessuno", ButtonKind::Ghost)
                     .on_click(cx.listener(|this, _, _, cx| {
-                        if this.busy {
-                            return;
-                        }
-                        this.open_purge_confirm();
+                        this.selected_quarantine.clear();
                         cx.notify();
-                    })),
-                )
-                .into_any_element()
-        } else {
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(disabled_button(
+                    }))
+                    .into_any_element()
+            } else {
+                disabled_button("btn-q-none", "Nessuno").into_any_element()
+            })
+            .child(if can_act {
+                button(
                     "btn-restore-quarantine",
-                    "Ripristina tutti",
-                ))
-                .child(disabled_button(
-                    "btn-purge-quarantine",
-                    "Elimina definitivamente",
-                ))
+                    format!("Ripristina ({sel_count})"),
+                    ButtonKind::Ghost,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    if this.busy {
+                        return;
+                    }
+                    this.open_restore_confirm();
+                    cx.notify();
+                }))
                 .into_any_element()
-        };
+            } else {
+                disabled_button("btn-restore-quarantine", format!("Ripristina ({sel_count})"))
+                    .into_any_element()
+            })
+            .child(if can_act {
+                button(
+                    "btn-purge-quarantine",
+                    format!("Elimina ({sel_count})"),
+                    ButtonKind::Danger,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    if this.busy {
+                        return;
+                    }
+                    this.open_purge_confirm();
+                    cx.notify();
+                }))
+                .into_any_element()
+            } else {
+                disabled_button("btn-purge-quarantine", format!("Elimina ({sel_count})"))
+                    .into_any_element()
+            })
+            .into_any_element();
         let header = card()
             .child(
                 div()
@@ -1763,10 +3203,11 @@ impl TergoApp {
                                     .text_sm()
                                     .text_color(rgb(MUTED))
                                     .child(format!(
-                                        "{} elementi · {} file · {} — in %LOCALAPPDATA%\\Tergo\\Quarantena",
+                                        "{} elementi · {} file · {} — selezionati: {}",
                                         fmt_int(count as u64),
                                         fmt_int(files),
-                                        human(bytes)
+                                        human(bytes),
+                                        sel_count
                                     )),
                             ),
                     )
@@ -1776,7 +3217,7 @@ impl TergoApp {
                 div()
                     .text_xs()
                     .text_color(rgb(MUTED))
-                    .child("Gli elementi spostati qui da pulizia, residui AppData e sessioni AI su file possono essere ripristinati nei percorsi originali o eliminati definitivamente."),
+                    .child("Clicca le righe per selezionare gli elementi da ripristinare nei percorsi originali o eliminare definitivamente."),
             );
 
         let mut content: Vec<AnyElement> = vec![header.into_any_element()];
@@ -1793,16 +3234,41 @@ impl TergoApp {
             );
         } else {
             let mut rows: Vec<AnyElement> = Vec::new();
-            for item in self.quarantine.iter().take(60) {
+            for (qi, item) in self.quarantine.iter().take(120).enumerate() {
+                let key = (item.batch.clone(), item.rel_dir.clone());
+                let is_sel = self.selected_quarantine.contains(&key);
                 rows.push(
                     div()
+                        .id(SharedString::from(format!("quar-row-{qi}")))
                         .flex()
                         .items_center()
                         .gap_3()
                         .px_3()
                         .py_2()
                         .rounded_md()
-                        .bg(rgb(PANEL_2))
+                        .bg(if is_sel { rgb(0x1b2a42) } else { rgb(PANEL_2) })
+                        .border_1()
+                        .border_color(if is_sel { rgb(ACCENT) } else { rgb(BORDER) })
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if this.busy {
+                                return;
+                            }
+                            if this.selected_quarantine.contains(&key) {
+                                this.selected_quarantine.remove(&key);
+                            } else {
+                                this.selected_quarantine.insert(key.clone());
+                            }
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .w(px(22.))
+                                .text_xs()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(if is_sel { rgb(GREEN) } else { rgb(MUTED) })
+                                .child(if is_sel { "[x]" } else { "[ ]" }),
+                        )
                         .child(pill(clip(&item.kind, 20), ACCENT, 0x16264a))
                         .child(
                             div()
@@ -1810,7 +3276,7 @@ impl TergoApp {
                                 .min_w(px(0.))
                                 .text_xs()
                                 .text_color(rgb(TEXT))
-                                .child(clip_left(&item.original_label(), 76)),
+                                .child(clip_left(&item.original_label(), 70)),
                         )
                         .child(
                             div()
@@ -1824,12 +3290,12 @@ impl TergoApp {
             }
             let mut list = card().child(row_label("Elementi in quarantena"));
             list = list.children(rows);
-            if count > 60 {
+            if count > 120 {
                 list = list.child(
                     div()
                         .text_xs()
                         .text_color(rgb(MUTED))
-                        .child(format!("... e altri {} elementi", count - 60)),
+                        .child(format!("... e altri {} elementi", count - 120)),
                 );
             }
             content.push(list.into_any_element());
@@ -1910,7 +3376,12 @@ impl TergoApp {
         let is_danger = self
             .confirm
             .as_ref()
-            .map(|d| matches!(d.kind, ConfirmKind::PurgeQuarantine { .. }))
+            .map(|d| {
+                matches!(
+                    d.kind,
+                    ConfirmKind::PurgeQuarantine { .. } | ConfirmKind::EmptyRecycleBin { .. }
+                )
+            })
             .unwrap_or(false);
         let card = div()
             .w(px(620.))
@@ -1979,6 +3450,7 @@ impl TergoApp {
 fn tab_id(tab: Tab) -> &'static str {
     match tab {
         Tab::Clean => "clean",
+        Tab::Windows => "windows",
         Tab::Sessions => "sessions",
         Tab::AppData => "appdata",
         Tab::Quarantine => "quarantine",
@@ -1989,6 +3461,7 @@ impl Render for TergoApp {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let content = match self.tab {
             Tab::Clean => self.render_clean_tab(cx),
+            Tab::Windows => self.render_windows_tab(cx),
             Tab::Sessions => self.render_sessions_tab(cx),
             Tab::AppData => self.render_appdata_tab(cx),
             Tab::Quarantine => self.render_quarantine_tab(cx),
@@ -2025,6 +3498,7 @@ fn main() {
     for arg in std::env::args().skip(1) {
         let value = arg.strip_prefix("--tab=").unwrap_or(arg.as_str());
         initial_tab = match value {
+            "windows" => Tab::Windows,
             "sessions" => Tab::Sessions,
             "appdata" => Tab::AppData,
             "quarantine" => Tab::Quarantine,

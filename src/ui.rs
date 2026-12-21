@@ -2,14 +2,24 @@
 //! console reale. In modalita' interattiva nulla viene modificato finche'
 //! l'utente non seleziona `P` e conferma scrivendo `SI`.
 
-use crate::cleaner::{self, Cat, CleanTotals, ScanReport, CATS};
+use crate::cleaner::{self, Cat, CleanOptions, CleanTotals, ScanReport, DEV_TARGETS, CATS};
 use crate::diskcleanup;
-use crate::orphans::{self, OrphanCandidate, OrphanReport, QuarantineItem};
+use crate::orphans::{self, OrphanCandidate, OrphanReport, OrphanScanOptions, QuarantineItem};
 use crate::sessions::{self, CliKind, SessionCleanResult, SessionEntry, SessionScan};
 use crate::win;
 use crate::win::Profile;
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
+
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CleanmgrMode {
+    Gui,
+    SageSet(u32),
+    SageRun(u32),
+    AutoClean,
+}
 
 static COLORS: AtomicBool = AtomicBool::new(false);
 
@@ -102,7 +112,13 @@ fn type_label(cat: Cat, admin: bool) -> &'static str {
 fn print_header(profile: &Profile, age_hours: u64) {
     let line = "=".repeat(86);
     println!("{}", c("1;36", &line));
-    println!("{}", c("1;36", " Tergo 1.3  -  pulizia Windows minima, a rischio zero"));
+    println!(
+        "{}",
+        c(
+            "1;36",
+            &format!(" Tergo {VERSION}  -  pulizia Windows minima, a rischio zero")
+        )
+    );
     println!("{}", c("1;36", &line));
 
     let mut os = profile.os_name.clone();
@@ -577,17 +593,141 @@ fn print_details(admin: bool) {
     );
 }
 
-pub fn run_cli_scan(profile: &Profile, age_hours: u64) -> i32 {
+fn print_dev_targets(report: &ScanReport, opts: &CleanOptions) {
+    let any_present = DEV_TARGETS
+        .iter()
+        .any(|t| report.dev_targets[t.idx()].present);
+    if !any_present {
+        return;
+    }
+    println!("\n {}", c("1;36", "Sottovoci cache sviluppatore (devcache)"));
+    for (i, target) in DEV_TARGETS.iter().enumerate() {
+        let stat = &report.dev_targets[target.idx()];
+        if !stat.present && !opts.dev_targets[target.idx()] {
+            continue;
+        }
+        let mark = if opts.dev_targets[target.idx()] { "[x]" } else { "[ ]" };
+        let ro = if stat.readonly_files > 0 {
+            format!(
+                " · {} readonly ({})",
+                fmt_int(stat.readonly_files),
+                human(stat.readonly_bytes)
+            )
+        } else {
+            String::new()
+        };
+        let extra = if target.default_selected() { "default" } else { "opt-in" };
+        println!(
+            "  {:>2}  {}  {:<24} {:<8} {:>10}  {:>8} file{}",
+            i + 1,
+            mark,
+            target.label(),
+            extra,
+            human(stat.eligible_bytes),
+            fmt_int(stat.eligible_files),
+            ro
+        );
+    }
+}
+
+fn print_explanations(
+    report: &ScanReport,
+    orphan_report: &OrphanReport,
+    session_scan: &SessionScan,
+    age_hours: u64,
+) {
+    println!(
+        "\n {}",
+        c("1;36", "Diagnostica: perche' file e cartelle risultano protetti")
+    );
+    println!("\n {}", c("1", "1) Categorie cache/temp"));
+    for cat in CATS {
+        let sc = &report.cats[cat.idx()];
+        if sc.protected_files > 0 || sc.readonly_files > 0 {
+            println!(
+                "  - {:<36} soglia (< {}): {} file ({}) · sola lettura: {} file ({})",
+                cat.title(),
+                age_label(age_hours),
+                fmt_int(sc.protected_files),
+                human(sc.protected_bytes),
+                fmt_int(sc.readonly_files),
+                human(sc.readonly_bytes)
+            );
+        }
+    }
+    if !report.skipped_roots.is_empty() {
+        println!("\n  Radici saltate:");
+        for skipped in &report.skipped_roots {
+            println!(
+                "   - [{}] {:<28} {}",
+                short_label(skipped.cat),
+                skipped.label,
+                c("2", &skipped.reason)
+            );
+        }
+    }
+    println!(
+        "\n {}",
+        c(
+            "1",
+            &format!(
+                "2) Cartelle AppData escluse ({} cartelle)",
+                orphan_report.skipped.len()
+            )
+        )
+    );
+    if orphan_report.skipped.is_empty() {
+        println!("  (nessuna cartella esclusa)");
+    } else {
+        for item in &orphan_report.skipped {
+            println!(
+                "  - {:<42} {}",
+                truncate_chars(&item.display_path(), 42),
+                c("2", &item.reason)
+            );
+        }
+    }
+    let skipped_sessions: usize = session_scan.skipped().count();
+    if skipped_sessions > 0 {
+        println!(
+            "\n {}",
+            c(
+                "1",
+                &format!("3) Sessioni AI protette o non verificabili ({skipped_sessions})")
+            )
+        );
+        for entry in session_scan.skipped().take(40) {
+            println!(
+                "  - {:<14} {:<30} {}",
+                entry.cli.label(),
+                truncate_chars(&entry.short_id(), 30),
+                c("2", &entry.skip_reason)
+            );
+        }
+        if skipped_sessions > 40 {
+            println!("  ... e altre {} sessioni protette", skipped_sessions - 40);
+        }
+    }
+}
+
+pub fn run_cli_scan_with_opts(
+    profile: &Profile,
+    age_hours: u64,
+    clean_opts: &CleanOptions,
+    orphan_opts: &OrphanScanOptions,
+    explain: bool,
+) -> i32 {
     COLORS.store(win::enable_virtual_terminal(), Ordering::Relaxed);
     let started = std::time::Instant::now();
-    let report = cleaner::scan_all(profile.admin, age_hours, profile.workers);
-    let orphan_report = orphans::scan_orphans(age_hours, profile.workers);
+    let report = cleaner::scan_all_with_opts(profile.admin, age_hours, profile.workers, clean_opts);
+    let orphan_report = orphans::scan_orphans_with_opts(age_hours, profile.workers, orphan_opts);
     let session_scan = sessions::scan_sessions();
     let elapsed = started.elapsed().as_millis();
 
     print_header(profile, age_hours);
     print_table(&report, &[false; 6], profile.admin, false);
     print_all_totals(&report);
+    print_dev_targets(&report, clean_opts);
     let all = [true; 6];
     print_diagnostics(&report, &all, Some(elapsed), false);
 
@@ -601,11 +741,22 @@ pub fn run_cli_scan(profile: &Profile, age_hours: u64) -> i32 {
     print_orphan_listing(&orphan_report, None, age_hours);
     print_quarantine_brief();
 
+    if explain {
+        print_explanations(&report, &orphan_report, &session_scan, age_hours);
+    }
+
     println!(
         "\n {}",
         c(
             "2",
             "Sola analisi: nessun file e' stato modificato. Per pulire: tergo --clean --yes (--all per le opzionali)."
+        )
+    );
+    println!(
+        " {}",
+        c(
+            "2",
+            "Per vedere cosa viene escluso e perche': tergo --explain. Per gli strumenti Microsoft: tergo --windows."
         )
     );
     println!(
@@ -625,23 +776,192 @@ pub fn run_cli_scan(profile: &Profile, age_hours: u64) -> i32 {
     0
 }
 
-/// Modalità `--full`: pulizia completa guidata da riga di comando.
-pub fn run_full_cleanup_cli(profile: &Profile, age_hours: u64) -> i32 {
+pub fn run_cli_scan(profile: &Profile, age_hours: u64) -> i32 {
+    run_cli_scan_with_opts(
+        profile,
+        age_hours,
+        &CleanOptions::default(),
+        &OrphanScanOptions::default(),
+        false,
+    )
+}
+
+pub fn run_cli_windows_status(profile: &Profile, age_hours: u64) -> i32 {
     COLORS.store(win::enable_virtual_terminal(), Ordering::Relaxed);
-    let _ = full_cleanup_wizard(profile, age_hours, false);
+    let shader = diskcleanup::shader_scan(age_hours, profile.workers);
+    let system = if profile.admin {
+        diskcleanup::system_scan(age_hours, profile.workers)
+    } else {
+        diskcleanup::CleanupScan::default()
+    };
+    let recycle = win::recycle_bin_info();
+    let profile1_handlers = diskcleanup::cleanmgr_profile_handler_count(1);
+    let storage_state = match diskcleanup::storage_sense_enabled() {
+        Some(true) => "attivo",
+        Some(false) => "spento (apri con --storage-sense o W -> S)",
+        None => "non disponibile",
+    };
+
+    print_header(profile, age_hours);
+    println!(
+        "\n {}",
+        c("1;36", "Strumenti Microsoft ufficiali e pulizia Windows")
+    );
+    println!("  Sensore memoria (Storage Sense): {storage_state}");
+    println!(
+        "  Profilo cleanmgr /sageset:1    : {}",
+        if profile1_handlers > 0 {
+            format!("configurato ({profile1_handlers} voci)")
+        } else {
+            "non configurato (usa --cleanmgr sageset:1 o W -> 8)".to_string()
+        }
+    );
+    println!(
+        "  Cestino                        : {} · {} elementi",
+        human(recycle.bytes),
+        fmt_int(recycle.items)
+    );
+    println!(
+        "  Cache shader GPU               : {} · {} file",
+        human(shader.bytes),
+        fmt_int(shader.files)
+    );
+    if profile.admin {
+        println!(
+            "  Dump sistema + WER macchina    : {} · {} file",
+            human(system.bytes),
+            fmt_int(system.files)
+        );
+    } else {
+        println!("  Dump sistema / DISM / DO       : richiedono amministratore (--elevate)");
+    }
+    println!(
+        "  Docker                         : {}",
+        if diskcleanup::docker_available() {
+            "attivo (disponibile docker system prune --force)"
+        } else {
+            "non attivo o non installato"
+        }
+    );
+    println!(
+        "\n {}",
+        c(
+            "2",
+            "Per eseguire azioni: tergo (menu W), tergo --full, tergo --cleanmgr gui|sageset:1|sagerun:1|autoclean, tergo --storage-sense."
+        )
+    );
     0
+}
+
+pub fn run_cli_cleanmgr(mode: CleanmgrMode) -> i32 {
+    COLORS.store(win::enable_virtual_terminal(), Ordering::Relaxed);
+    let result = match mode {
+        CleanmgrMode::Gui => {
+            println!("Avvio Pulizia disco di Windows (cleanmgr /d)...");
+            diskcleanup::launch_cleanmgr()
+        }
+        CleanmgrMode::SageSet(id) => {
+            println!("Avvio configurazione cleanmgr /sageset:{id}...");
+            diskcleanup::launch_cleanmgr_sageset(id)
+        }
+        CleanmgrMode::SageRun(id) => {
+            if !diskcleanup::cleanmgr_profile_configured(id) {
+                eprintln!(
+                    "Profilo cleanmgr /sageset:{id} non configurato: esegui prima 'tergo --cleanmgr sageset:{id}'."
+                );
+                return 2;
+            }
+            println!("Avvio cleanmgr /sagerun:{id}...");
+            diskcleanup::launch_cleanmgr_sagerun(id)
+        }
+        CleanmgrMode::AutoClean => {
+            println!("Avvio cleanmgr /autoclean...");
+            diskcleanup::launch_cleanmgr_autoclean()
+        }
+    };
+    match result {
+        Ok(code) => {
+            println!("cleanmgr terminato (codice {code}).");
+            if code == 0 { 0 } else { 1 }
+        }
+        Err(err) => {
+            eprintln!("Errore: {err}");
+            1
+        }
+    }
+}
+
+pub fn run_cli_open_storage_sense() -> i32 {
+    match diskcleanup::open_storage_sense_settings() {
+        Ok(()) => {
+            println!("Aperta pagina Impostazioni > Sensore memoria.");
+            0
+        }
+        Err(err) => {
+            eprintln!("Errore: {err}");
+            1
+        }
+    }
+}
+
+/// Modalità `--full`: pulizia completa guidata da riga di comando.
+pub fn run_full_cleanup_cli(
+    profile: &Profile,
+    age_hours: u64,
+    clean_opts: &CleanOptions,
+    orphan_opts: &OrphanScanOptions,
+) -> i32 {
+    COLORS.store(win::enable_virtual_terminal(), Ordering::Relaxed);
+    let _ = full_cleanup_wizard(profile, age_hours, clean_opts, orphan_opts, false);
+    0
+}
+
+/// Anteprima o esecuzione (con `--yes`) dello spostamento in quarantena degli shim orfani.
+pub fn run_cli_quarantine_shims(profile: &Profile, age_hours: u64, confirmed: bool) -> i32 {
+    COLORS.store(win::enable_virtual_terminal(), Ordering::Relaxed);
+    let report = orphans::scan_orphans(age_hours, profile.workers);
+    print_header(profile, age_hours);
+    println!("\n {}", c("1;36", "Shim .cmd/.bat orfani — quarantena reversibile"));
+    if report.orphan_shims.is_empty() {
+        println!("\n {}", c("1;32", "Nessuno shim orfano rilevato."));
+        return 0;
+    }
+    for (i, shim) in report.orphan_shims.iter().enumerate() {
+        println!(
+            "  {:>2}  {:<28} {:>8}  {:>5} g  {}",
+            i + 1,
+            truncate_chars(&shim.name, 28),
+            human(shim.bytes),
+            shim.idle_days,
+            c("2", &shim.path.display().to_string())
+        );
+    }
+    if !confirmed {
+        println!(
+            "\n {}",
+            c(
+                "1;33",
+                "Anteprima: nessuno shim spostato. Aggiungi --yes per spostarli in quarantena."
+            )
+        );
+        return 2;
+    }
+    let result = orphans::quarantine_shims(&report.orphan_shims);
+    print_quarantine_move_result(&result);
+    if result.moved.is_empty() { 1 } else { 0 }
 }
 
 /// Anteprima o esecuzione (con `--yes`) dello spostamento in quarantena di
 /// tutti i candidati residui AppData.
-pub fn run_cli_quarantine_orphans(
+pub fn run_cli_quarantine_orphans_with_opts(
     profile: &Profile,
     age_hours: u64,
+    orphan_opts: &OrphanScanOptions,
     confirmed: bool,
 ) -> i32 {
     COLORS.store(win::enable_virtual_terminal(), Ordering::Relaxed);
     let started = std::time::Instant::now();
-    let report = orphans::scan_orphans(age_hours, profile.workers);
+    let report = orphans::scan_orphans_with_opts(age_hours, profile.workers, orphan_opts);
     let elapsed = started.elapsed().as_millis();
 
     print_header(profile, age_hours);
@@ -691,6 +1011,19 @@ pub fn run_cli_quarantine_orphans(
     } else {
         0
     }
+}
+
+pub fn run_cli_quarantine_orphans(
+    profile: &Profile,
+    age_hours: u64,
+    confirmed: bool,
+) -> i32 {
+    run_cli_quarantine_orphans_with_opts(
+        profile,
+        age_hours,
+        &OrphanScanOptions::default(),
+        confirmed,
+    )
 }
 
 fn session_detail_label(entry: &SessionEntry) -> String {
@@ -1145,10 +1478,11 @@ fn print_clean_results(totals: &CleanTotals, elapsed_ms: u128) {
     println!("  Tempo impiegato         : {} s", fmt_seconds(elapsed_ms));
 }
 
-pub fn run_cli_clean(
+pub fn run_cli_clean_with_opts(
     profile: &Profile,
     selected: &[bool; 6],
     age_hours: u64,
+    clean_opts: &CleanOptions,
     confirmed: bool,
 ) -> i32 {
     COLORS.store(win::enable_virtual_terminal(), Ordering::Relaxed);
@@ -1159,11 +1493,29 @@ pub fn run_cli_clean(
 
     if !confirmed {
         let started = std::time::Instant::now();
-        let report = cleaner::scan_all(profile.admin, age_hours, profile.workers);
+        let report =
+            cleaner::scan_all_with_opts(profile.admin, age_hours, profile.workers, clean_opts);
         let elapsed = started.elapsed().as_millis();
         print_header(profile, age_hours);
         print_table(&report, selected, profile.admin, true);
         print_selection_summary(&report, selected);
+        if selected[Cat::DevCache.idx()] {
+            print_dev_targets(&report, clean_opts);
+            let ro_files = report.cats[Cat::DevCache.idx()].readonly_files;
+            let ro_bytes = report.cats[Cat::DevCache.idx()].readonly_bytes;
+            if ro_files > 0 {
+                println!(
+                    "  File readonly in devcache: {} ({}) — {}",
+                    fmt_int(ro_files),
+                    human(ro_bytes),
+                    if clean_opts.unlock_readonly_devcache {
+                        "verranno sbloccati ed eliminati (--include-readonly)"
+                    } else {
+                        "verranno saltati (usa --include-readonly per includerli)"
+                    }
+                );
+            }
+        }
         print_diagnostics(&report, selected, Some(elapsed), true);
         print_clean_plan(selected, &report, profile.admin);
         println!(
@@ -1178,7 +1530,10 @@ pub fn run_cli_clean(
 
     println!(
         "{}",
-        c("1;36", " Tergo 1.3  -  pulizia definitiva (non passa dal Cestino)")
+        c(
+            "1;36",
+            &format!(" Tergo {VERSION}  -  pulizia definitiva (non passa dal Cestino)")
+        )
     );
     let names: Vec<&str> = CATS
         .iter()
@@ -1192,6 +1547,15 @@ pub fn run_cli_clean(
         age_hours,
         profile.workers
     );
+    if selected[Cat::DevCache.idx()] && clean_opts.unlock_readonly_devcache {
+        println!(
+            " {}",
+            c(
+                "33",
+                " Opzione attiva: rimozione attributo sola lettura solo dentro devcache."
+            )
+        );
+    }
     if selected[Cat::Prefetch.idx()] && !profile.admin {
         println!(
             " {}",
@@ -1204,10 +1568,31 @@ pub fn run_cli_clean(
     println!("\n Pulizia in corso...");
     io::stdout().flush().ok();
 
-    let report = cleaner::clean_cats(selected, profile.admin, age_hours, profile.workers);
+    let report = cleaner::clean_cats_with_opts(
+        selected,
+        profile.admin,
+        age_hours,
+        profile.workers,
+        clean_opts,
+    );
     let totals = cleaner::clean_totals(&report.cats, selected);
     print_clean_results(&totals, report.elapsed_ms);
     0
+}
+
+pub fn run_cli_clean(
+    profile: &Profile,
+    selected: &[bool; 6],
+    age_hours: u64,
+    confirmed: bool,
+) -> i32 {
+    run_cli_clean_with_opts(
+        profile,
+        selected,
+        age_hours,
+        &CleanOptions::default(),
+        confirmed,
+    )
 }
 
 fn print_restore_result(result: &orphans::QuarantineActionResult) {
@@ -1362,7 +1747,13 @@ fn review_orphans(
                 " Comandi: numeri = attiva/disattiva · T tutte · N nessuna · V sposta selezionate in quarantena"
             )
         );
-        println!(" {}", c("1", "          B torna al menu senza modifiche"));
+        println!(
+            " {}",
+            c(
+                "1",
+                "          D vedi escluse (perche') · H quarantena shim orfani · B torna al menu"
+            )
+        );
 
         let Some(input) = read_line("\n > ") else {
             return (None, false);
@@ -1380,6 +1771,63 @@ fn review_orphans(
             "n" => {
                 selected.fill(false);
                 message = "Nessuna cartella selezionata.".to_string();
+            }
+            "d" => {
+                if color_enabled() {
+                    print!("\x1b[2J\x1b[H");
+                }
+                println!(
+                    "\n {}",
+                    c(
+                        "1;36",
+                        &format!(
+                            "Cartelle AppData escluse o non idonee ({})",
+                            report.skipped.len()
+                        )
+                    )
+                );
+                for item in &report.skipped {
+                    println!(
+                        "  - {:<42} {}",
+                        truncate_chars(&item.display_path(), 42),
+                        c("2", &item.reason)
+                    );
+                }
+                let _ = read_line("\n Premi Invio per tornare alla revisione...");
+            }
+            "h" => {
+                if report.orphan_shims.is_empty() {
+                    message = "Nessuno shim .cmd/.bat orfano rilevato.".to_string();
+                    continue;
+                }
+                println!("\n {}", c("1;33", "Shim orfani (target mancante su unita' presente):"));
+                for shim in &report.orphan_shims {
+                    println!(
+                        "  - {:<28} {:>8}  {}",
+                        truncate_chars(&shim.name, 28),
+                        human(shim.bytes),
+                        shim.path.display()
+                    );
+                }
+                let Some(answer) = read_line(
+                    "\n Spostare questi shim in quarantena (reversibile con K)? Scrivi SI: ",
+                ) else {
+                    return (None, false);
+                };
+                if !answer.trim().eq_ignore_ascii_case("si") {
+                    message = "Spostamento shim annullato.".to_string();
+                    continue;
+                }
+                let result = orphans::quarantine_shims(&report.orphan_shims);
+                print_quarantine_move_result(&result);
+                let _ = read_line("\n Premi Invio per tornare al menu...");
+                return (
+                    Some(format!(
+                        "Shim orfani: {} spostati in quarantena.",
+                        result.moved.len()
+                    )),
+                    !result.moved.is_empty(),
+                );
             }
             "v" => {
                 let chosen: Vec<OrphanCandidate> = candidates
@@ -1856,6 +2304,42 @@ fn windows_disk_cleanup_submenu(profile: &Profile, age_hours: u64) -> (Option<St
             c("1", "7"),
             c("1", "Docker prune")
         );
+        let p1_count = diskcleanup::cleanmgr_profile_handler_count(1);
+        println!(
+            " {}  {:<40} {}",
+            c("1", "8"),
+            c("1", "Configura profilo cleanmgr /sageset:1"),
+            if p1_count > 0 {
+                format!("gia' configurato ({p1_count} voci)")
+            } else {
+                "scegli una volta le voci da pulire".to_string()
+            }
+        );
+        println!(
+            " {}  {:<40} {}",
+            c("1", "9"),
+            c("1", "Esegui profilo cleanmgr /sagerun:1"),
+            if p1_count > 0 {
+                "esecuzione silenziosa ufficiale"
+            } else {
+                "configura prima con 8"
+            }
+        );
+        println!(
+            " {}  {:<40} file residui dopo upgrade Windows",
+            c("1", "A"),
+            c("1", "cleanmgr /autoclean")
+        );
+        println!(
+            " {}  {:<40} ms-settings:storagepolicies",
+            c("1", "S"),
+            c("1", "Apri Sensore memoria (Impostazioni)")
+        );
+        println!(
+            " {}  {:<40} ms-settings:storagesense",
+            c("1", "M"),
+            c("1", "Apri Archiviazione / File temporanei")
+        );
         println!(
             " {}  {:<40}",
             c("1", "B"),
@@ -2198,8 +2682,109 @@ fn windows_disk_cleanup_submenu(profile: &Profile, age_hours: u64) -> (Option<St
                 }
                 let _ = read_line("\n Premi Invio per continuare...");
             }
+            "8" => {
+                println!(
+                    "\n {}",
+                    c("1;33", "cleanmgr /sageset:1 — configurazione profilo ufficiale Microsoft")
+                );
+                println!(
+                    " {}",
+                    c(
+                        "2",
+                        "  Windows apre la finestra dove scegli le categorie una volta sola; il profilo potra' essere rieseguito con 9 o --cleanmgr sagerun:1."
+                    )
+                );
+                let Some(answer) = read_line("\n Aprire cleanmgr /sageset:1? Scrivi SI: ") else {
+                    return (last_summary, changed);
+                };
+                if !answer.trim().eq_ignore_ascii_case("si") {
+                    continue;
+                }
+                match diskcleanup::launch_cleanmgr_sageset(1) {
+                    Ok(code) => {
+                        let summary = format!("cleanmgr /sageset:1 terminato (codice {code}).");
+                        last_summary = Some(summary.clone());
+                        message = summary;
+                    }
+                    Err(err) => {
+                        message = err;
+                    }
+                }
+            }
+            "9" => {
+                if !diskcleanup::cleanmgr_profile_configured(1) {
+                    message =
+                        "Profilo /sageset:1 non ancora configurato: usa prima 8 per scegliere le categorie."
+                            .to_string();
+                    continue;
+                }
+                let Some(answer) =
+                    read_line("\n Eseguire cleanmgr /sagerun:1 (silenzioso)? Scrivi SI: ")
+                else {
+                    return (last_summary, changed);
+                };
+                if !answer.trim().eq_ignore_ascii_case("si") {
+                    continue;
+                }
+                println!("\n Avvio cleanmgr /sagerun:1...");
+                io::stdout().flush().ok();
+                match diskcleanup::launch_cleanmgr_sagerun(1) {
+                    Ok(code) => {
+                        changed = true;
+                        let summary = format!("cleanmgr /sagerun:1 terminato (codice {code}).");
+                        println!("\n {}", c("1;32", &summary));
+                        last_summary = Some(summary);
+                    }
+                    Err(err) => {
+                        message = err;
+                        continue;
+                    }
+                }
+                let _ = read_line("\n Premi Invio per continuare...");
+            }
+            "a" => {
+                let Some(answer) =
+                    read_line("\n Eseguire cleanmgr /autoclean (residui upgrade)? Scrivi SI: ")
+                else {
+                    return (last_summary, changed);
+                };
+                if !answer.trim().eq_ignore_ascii_case("si") {
+                    continue;
+                }
+                println!("\n Avvio cleanmgr /autoclean...");
+                io::stdout().flush().ok();
+                match diskcleanup::launch_cleanmgr_autoclean() {
+                    Ok(code) => {
+                        changed = true;
+                        let summary = format!("cleanmgr /autoclean terminato (codice {code}).");
+                        println!("\n {}", c("1;32", &summary));
+                        last_summary = Some(summary);
+                    }
+                    Err(err) => {
+                        message = err;
+                        continue;
+                    }
+                }
+                let _ = read_line("\n Premi Invio per continuare...");
+            }
+            "s" => match diskcleanup::open_storage_sense_settings() {
+                Ok(()) => {
+                    message = "Aperta pagina Impostazioni > Sensore memoria.".to_string();
+                }
+                Err(err) => {
+                    message = err;
+                }
+            },
+            "m" => match diskcleanup::open_storage_settings() {
+                Ok(()) => {
+                    message = "Aperta pagina Impostazioni > Archiviazione.".to_string();
+                }
+                Err(err) => {
+                    message = err;
+                }
+            },
             _ => {
-                message = "Scelta non valida: usa 1-7 oppure B.".to_string();
+                message = "Scelta non valida: usa 1-9, A, S, M oppure B.".to_string();
             }
         }
     }
@@ -2213,13 +2798,25 @@ fn ask_confirmation(prompt: &str) -> Option<bool> {
 
 /// Pulizia completa guidata: usata dal menu (tasto F) e da `--full`.
 /// Per ogni voce rischiosa o in forse chiede conferma esplicita.
-fn full_cleanup_wizard(profile: &Profile, age_hours: u64, interactive: bool) -> Option<String> {
+fn full_cleanup_wizard(
+    profile: &Profile,
+    age_hours: u64,
+    clean_opts: &CleanOptions,
+    orphan_opts: &OrphanScanOptions,
+    interactive: bool,
+) -> Option<String> {
     if interactive && color_enabled() {
         print!("\x1b[2J\x1b[H");
     }
     let line = "=".repeat(86);
     println!("{}", c("1;36", &line));
-    println!("{}", c("1;36", " Tergo 1.4 - Pulizia completa guidata"));
+    println!(
+        "{}",
+        c(
+            "1;36",
+            &format!(" Tergo {VERSION} - Pulizia completa guidata")
+        )
+    );
     println!("{}", c("1;36", &line));
     println!(
         " Profilo: {} · soglia {} ({} ore) · {} worker I/O",
@@ -2266,8 +2863,9 @@ fn full_cleanup_wizard(profile: &Profile, age_hours: u64, interactive: bool) -> 
     println!();
 
     let started = std::time::Instant::now();
-    let report = cleaner::scan_all(profile.admin, age_hours, profile.workers);
-    let orphan_report = orphans::scan_orphans(age_hours, profile.workers);
+    let report =
+        cleaner::scan_all_with_opts(profile.admin, age_hours, profile.workers, clean_opts);
+    let orphan_report = orphans::scan_orphans_with_opts(age_hours, profile.workers, orphan_opts);
     let quarantined_before = orphans::list_quarantine();
     let q_before_bytes: u64 = quarantined_before.iter().map(|item| item.bytes).sum();
     let shader = diskcleanup::shader_scan(age_hours, profile.workers);
@@ -2447,7 +3045,28 @@ fn full_cleanup_wizard(profile: &Profile, age_hours: u64, interactive: bool) -> 
             )
         );
         if ask(" Pulisco le cache sviluppatore? Scrivi SI per confermare: ") == Some(true) {
-            let r = cleaner::clean_cats(&dev_sel, profile.admin, age_hours, profile.workers);
+            let mut run_opts = clean_opts.clone();
+            let ro_files = report.cats[Cat::DevCache.idx()].readonly_files;
+            let ro_bytes = report.cats[Cat::DevCache.idx()].readonly_bytes;
+            if ro_files > 0 && !run_opts.unlock_readonly_devcache {
+                println!(
+                    "  Trovati {} file in sola lettura ({}) in devcache.",
+                    fmt_int(ro_files),
+                    human(ro_bytes)
+                );
+                if ask("  Sbloccare ed eliminare anche i file readonly in devcache? SI/no: ")
+                    == Some(true)
+                {
+                    run_opts.unlock_readonly_devcache = true;
+                }
+            }
+            let r = cleaner::clean_cats_with_opts(
+                &dev_sel,
+                profile.admin,
+                age_hours,
+                profile.workers,
+                &run_opts,
+            );
             let t = cleaner::clean_totals(&r.cats, &dev_sel);
             print_clean_results(&t, r.elapsed_ms);
             executed += 1;
@@ -2517,24 +3136,52 @@ fn full_cleanup_wizard(profile: &Profile, age_hours: u64, interactive: bool) -> 
     }
 
     if profile.admin {
-        println!(
-            "\n Pulizia disco di Windows (cleanmgr): interfaccia Microsoft per Update Cleanup, Windows.old, driver package, anteprime, WER, Delivery Optimization, ..."
-        );
-        if ask(" Avviare Pulizia disco di Windows? (chiudi la finestra Microsoft per continuare) SI/no: ")
-            == Some(true)
-        {
-            println!("\n Avvio Pulizia disco di Windows...");
-            io::stdout().flush().ok();
-            match diskcleanup::launch_cleanmgr() {
-                Ok(code) => {
-                    println!(" Pulizia disco di Windows terminata (codice {code}).");
-                    executed += 1;
+        let p1_ready = diskcleanup::cleanmgr_profile_configured(1);
+        if p1_ready {
+            println!(
+                "\n Pulizia disco di Windows: profilo /sageset:1 configurato (esecuzione silenziosa ufficiale)."
+            );
+            if ask(" Eseguire cleanmgr /sagerun:1? Scrivi SI per confermare: ") == Some(true) {
+                println!("\n Avvio cleanmgr /sagerun:1...");
+                io::stdout().flush().ok();
+                match diskcleanup::launch_cleanmgr_sagerun(1) {
+                    Ok(code) => {
+                        println!(" cleanmgr /sagerun:1 terminato (codice {code}).");
+                        executed += 1;
+                    }
+                    Err(err) => println!(" {}", c("31", &format!(" {err}"))),
                 }
-                Err(err) => println!(" {}", c("31", &format!(" {err}"))),
+            } else {
+                skipped += 1;
+                println!(" cleanmgr /sagerun:1 saltato.");
             }
         } else {
-            skipped += 1;
-            println!(" Pulizia disco di Windows saltata.");
+            println!(
+                "\n Pulizia disco di Windows (cleanmgr): interfaccia Microsoft per Update Cleanup, Windows.old, driver package, anteprime, WER, Delivery Optimization, ..."
+            );
+            println!(
+                " {}",
+                c(
+                    "2",
+                    " Suggerimento: con W -> 8 o --cleanmgr sageset:1 puoi salvare il profilo automatico una volta sola."
+                )
+            );
+            if ask(" Avviare Pulizia disco di Windows? (chiudi la finestra Microsoft per continuare) SI/no: ")
+                == Some(true)
+            {
+                println!("\n Avvio Pulizia disco di Windows...");
+                io::stdout().flush().ok();
+                match diskcleanup::launch_cleanmgr() {
+                    Ok(code) => {
+                        println!(" Pulizia disco di Windows terminata (codice {code}).");
+                        executed += 1;
+                    }
+                    Err(err) => println!(" {}", c("31", &format!(" {err}"))),
+                }
+            } else {
+                skipped += 1;
+                println!(" Pulizia disco di Windows saltata.");
+            }
         }
 
         println!(
@@ -2633,7 +3280,7 @@ fn full_cleanup_wizard(profile: &Profile, age_hours: u64, interactive: bool) -> 
     );
     let storage_state = match diskcleanup::storage_sense_enabled() {
         Some(true) => "attivo",
-        Some(false) => "spento (consigliato attivarlo da Impostazioni > Sistema > Archiviazione)",
+        Some(false) => "spento (apri con W -> S oppure 'tergo --storage-sense')",
         None => "stato non disponibile",
     };
     println!(" Storage Sense: {storage_state}.");
@@ -2758,6 +3405,26 @@ fn full_cleanup_wizard(profile: &Profile, age_hours: u64, interactive: bool) -> 
         println!("\n Fase 6 - Elementi in forse: nessuno.");
     }
 
+    if !orphan_report.orphan_shims.is_empty() {
+        println!(
+            "\n {} ({} shim .cmd/.bat con target mancante)",
+            c("1;33", "Shim orfani rilevati"),
+            orphan_report.orphan_shims.len()
+        );
+        for shim in &orphan_report.orphan_shims {
+            println!("  - {}  ({})", shim.name, shim.path.display());
+        }
+        if ask(" Spostare questi shim orfani in quarantena (reversibile con K)? SI/no: ")
+            == Some(true)
+        {
+            let r = orphans::quarantine_shims(&orphan_report.orphan_shims);
+            print_quarantine_move_result(&r);
+            executed += 1;
+        } else {
+            skipped += 1;
+        }
+    }
+
     // ------------------------------------------------------------------
     // Riepilogo
     // ------------------------------------------------------------------
@@ -2803,9 +3470,133 @@ fn default_selection() -> [bool; 6] {
     selected
 }
 
+fn devcache_options_dialog(report: &ScanReport, opts: &mut CleanOptions) -> bool {
+    let mut message =
+        "Le sottovoci default sono attive; quelle extra (Cargo, Playwright, ecc.) vanno attivate qui.".to_string();
+    let mut changed = false;
+    loop {
+        if color_enabled() {
+            print!("\x1b[2J\x1b[H");
+        }
+        let line = "=".repeat(86);
+        println!("{}", c("1;36", &line));
+        println!(
+            "{}",
+            c("1;36", " Tergo - Sottovoci devcache e file in sola lettura")
+        );
+        println!("{}", c("1;36", &line));
+        println!();
+        for (i, target) in DEV_TARGETS.iter().enumerate() {
+            let stat = &report.dev_targets[target.idx()];
+            let mark = if opts.dev_targets[target.idx()] { "[x]" } else { "[ ]" };
+            let tag = if target.default_selected() { "default" } else { "opt-in " };
+            let info = if stat.present {
+                if stat.readonly_files > 0 {
+                    format!(
+                        "{} · {} file ({} readonly)",
+                        human(stat.eligible_bytes),
+                        fmt_int(stat.eligible_files),
+                        fmt_int(stat.readonly_files)
+                    )
+                } else {
+                    format!(
+                        "{} · {} file",
+                        human(stat.eligible_bytes),
+                        fmt_int(stat.eligible_files)
+                    )
+                }
+            } else {
+                "non presente".to_string()
+            };
+            let row = format!(
+                " {:>2}  {}  {:<24} [{}]  {:<28}",
+                i + 1,
+                mark,
+                target.label(),
+                tag,
+                info
+            );
+            println!("{}", if opts.dev_targets[target.idx()] { c("33", &row) } else { c("2", &row) });
+            println!("      {}", c("2", target.description()));
+        }
+        println!(
+            "\n  Sola lettura in devcache: {}",
+            if opts.unlock_readonly_devcache {
+                c("33", "ATTIVO (sblocca ed elimina readonly solo in devcache)")
+            } else {
+                c("2", "disattivo (file readonly saltati)")
+            }
+        );
+        if !message.is_empty() {
+            println!("\n {}", c("1;36", &message));
+        }
+        println!();
+        println!(
+            " {}",
+            c(
+                "1",
+                " Comandi: 1-14 attiva/disattiva · S solo default · T tutte · O toggle readonly · B torna"
+            )
+        );
+        let Some(input) = read_line("\n > ") else {
+            return changed;
+        };
+        let cmd = input.trim().to_lowercase();
+        message.clear();
+        match cmd.as_str() {
+            "" => {}
+            "b" => return changed,
+            "s" => {
+                opts.dev_targets = cleaner::default_dev_selection();
+                changed = true;
+                message = "Ripristinate le sottovoci default.".to_string();
+            }
+            "t" => {
+                opts.dev_targets = cleaner::all_dev_selection();
+                changed = true;
+                message = "Attivate tutte le sottovoci devcache (Playwright resta >= 30 giorni).".to_string();
+            }
+            "o" => {
+                opts.unlock_readonly_devcache = !opts.unlock_readonly_devcache;
+                changed = true;
+                message = if opts.unlock_readonly_devcache {
+                    "Sblocco file readonly in devcache ATTIVATO.".to_string()
+                } else {
+                    "Sblocco file readonly in devcache disattivato.".to_string()
+                };
+            }
+            other => match other.parse::<usize>() {
+                Ok(num) if (1..=DEV_TARGETS.len()).contains(&num) => {
+                    let target = DEV_TARGETS[num - 1];
+                    let idx = target.idx();
+                    opts.dev_targets[idx] = !opts.dev_targets[idx];
+                    changed = true;
+                    message = format!(
+                        "{}: {}",
+                        if opts.dev_targets[idx] { "Attivata" } else { "Disattivata" },
+                        target.label()
+                    );
+                }
+                _ => message = "Usa 1-14, S, T, O o B.".to_string(),
+            },
+        }
+    }
+}
+
+fn explain_dialog(report: &ScanReport, orphan_report: &OrphanReport, age_hours: u64) {
+    if color_enabled() {
+        print!("\x1b[2J\x1b[H");
+    }
+    let session_scan = sessions::scan_sessions();
+    print_explanations(report, orphan_report, &session_scan, age_hours);
+    let _ = read_line("\n Premi Invio per tornare al menu...");
+}
+
 pub fn run_interactive(profile: &Profile) -> i32 {
     COLORS.store(win::enable_virtual_terminal(), Ordering::Relaxed);
     let mut selected = default_selection();
+    let mut clean_opts = CleanOptions::default();
+    let orphan_opts = OrphanScanOptions::default();
     let thresholds: [u64; 5] = [168, 72, 24, 336, 720];
     let mut threshold_idx = 0usize;
     let mut age_hours = thresholds[threshold_idx];
@@ -2817,7 +3608,7 @@ pub fn run_interactive(profile: &Profile) -> i32 {
     let mut first_render = true;
 
     loop {
-        // L'analisi viene rifatta solo quando serve (avvio, R, G, dopo una pulizia
+        // L'analisi viene rifatta solo quando serve (avvio, R, G, D, dopo una pulizia
         // o una quarantena): attivare/disattivare categorie ridisegna la tabella
         // senza rileggere il disco.
         if report.is_none() || app_residues.is_none() {
@@ -2826,8 +3617,14 @@ pub fn run_interactive(profile: &Profile) -> i32 {
                 io::stdout().flush().ok();
             }
             let started = std::time::Instant::now();
-            let cleaner_report = cleaner::scan_all(profile.admin, age_hours, profile.workers);
-            let residue_report = orphans::scan_orphans(age_hours, profile.workers);
+            let cleaner_report = cleaner::scan_all_with_opts(
+                profile.admin,
+                age_hours,
+                profile.workers,
+                &clean_opts,
+            );
+            let residue_report =
+                orphans::scan_orphans_with_opts(age_hours, profile.workers, &orphan_opts);
             report = Some(cleaner_report);
             app_residues = Some(residue_report);
             scan_ms = started.elapsed().as_millis();
@@ -2862,21 +3659,21 @@ pub fn run_interactive(profile: &Profile) -> i32 {
             " {}",
             c(
                 "1",
-                "          G cambia soglia · R rianalizza · P pulisci selezionate · Q esci"
+                "          D sottovoci devcache · X perche' protetto · G soglia · R rianalizza · P pulisci"
             )
         );
         println!(
             " {}",
             c(
                 "1",
-                "          F pulizia completa guidata · A sessioni AI concluse · L residui AppData · K quarantena"
+                "          F pulizia completa · A sessioni AI · L residui AppData · K quarantena · Q esci"
             )
         );
         println!(
             " {}",
             c(
                 "1",
-                "          W Pulizia disco di Windows (cleanmgr, Cestino, DISM, Docker)"
+                "          W Pulizia disco Windows (cleanmgr, Sensore memoria, Cestino, DISM, Docker)"
             )
         );
         if !profile.admin {
@@ -2915,6 +3712,18 @@ pub fn run_interactive(profile: &Profile) -> i32 {
                 app_residues = None;
                 message = "Analisi aggiornata.".to_string();
             }
+            "d" => {
+                let report_ref = report.as_ref().expect("report appena calcolato");
+                if devcache_options_dialog(report_ref, &mut clean_opts) {
+                    report = None;
+                    message = "Opzioni devcache aggiornate.".to_string();
+                }
+            }
+            "x" => {
+                let report_ref = report.as_ref().expect("report appena calcolato");
+                let residues_ref = app_residues.as_ref().expect("residui appena calcolati");
+                explain_dialog(report_ref, residues_ref, age_hours);
+            }
             "g" => {
                 threshold_idx = (threshold_idx + 1) % thresholds.len();
                 age_hours = thresholds[threshold_idx];
@@ -2928,7 +3737,7 @@ pub fn run_interactive(profile: &Profile) -> i32 {
             }
             "l" => {
                 let residues = app_residues.as_ref().expect("residui appena calcolati");
-                if residues.candidates.is_empty() {
+                if residues.candidates.is_empty() && residues.orphan_shims.is_empty() {
                     message =
                         "Nessun residuo app affidabile con i criteri attuali (inattivi da almeno 30 giorni)."
                             .to_string();
@@ -2949,7 +3758,9 @@ pub fn run_interactive(profile: &Profile) -> i32 {
                 }
             }
             "f" => {
-                if let Some(summary) = full_cleanup_wizard(profile, age_hours, true) {
+                if let Some(summary) =
+                    full_cleanup_wizard(profile, age_hours, &clean_opts, &orphan_opts, true)
+                {
                     message = summary;
                 }
                 report = None;
@@ -3045,8 +3856,13 @@ pub fn run_interactive(profile: &Profile) -> i32 {
                 }
                 println!("\n Pulizia in corso...");
                 io::stdout().flush().ok();
-                let clean_report =
-                    cleaner::clean_cats(&selected, profile.admin, age_hours, profile.workers);
+                let clean_report = cleaner::clean_cats_with_opts(
+                    &selected,
+                    profile.admin,
+                    age_hours,
+                    profile.workers,
+                    &clean_opts,
+                );
                 let totals = cleaner::clean_totals(&clean_report.cats, &selected);
                 print_clean_results(&totals, clean_report.elapsed_ms);
                 let _ = read_line("\n Premi Invio per vedere la situazione aggiornata...");
@@ -3075,7 +3891,7 @@ pub fn run_interactive(profile: &Profile) -> i32 {
                     );
                 }
                 _ => {
-                    message = "Comando non riconosciuto. Usa i numeri 1-6 oppure S, T, N, I, G, R, P, F, L, K, W, Q.".to_string();
+                    message = "Comando non riconosciuto. Usa 1-6 oppure S, T, N, I, D, X, G, R, P, F, A, L, K, W, Q.".to_string();
                 }
             },
         }

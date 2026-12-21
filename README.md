@@ -8,8 +8,8 @@ Un pulitore Windows piccolo, leggibile e prudente, scritto in **Rust puro**.
 
 L'obiettivo è semplice: liberare spazio reale (cache, updater dimenticati, residui in `AppData`, vecchie sessioni AI concluse) **senza** comportamento da "tweaker", **senza** toccare registro, servizi o file personali e **senza** chiedere fiducia cieca. Ogni modifica parte da una scansione in sola lettura; tutto ciò che non è chiaramente rigenerabile finisce in una quarantena reversibile con manifest.
 
-- **Console (`tergo.exe`)**: ~632 KB, CRT statico, zero dipendenze esterne (solo DLL di sistema Windows + `winsqlite3.dll` caricata dinamicamente quando serve), nessuna rete, nessun installer.
-- **UI nativa GPU opzionale (`tergo-gui.exe`)**: ~7,9 MB, costruita con **GPUI 0.3** (Direct3D 11 + DirectWrite, nessuna WebView) tramite `--features gui`. Il binario console non dipende da GPUI.
+- **Console (`tergo.exe`)**: ~690 KB, CRT statico, zero dipendenze esterne (solo DLL di sistema Windows + `winsqlite3.dll` caricata dinamicamente quando serve), nessuna rete, nessun installer.
+- **UI nativa GPU opzionale (`tergo-gui.exe`)**: ~8,1 MB, costruita con **GPUI 0.3** (Direct3D 11 + DirectWrite, nessuna WebView) tramite `--features gui`. Il binario console non dipende da GPUI.
 
 ---
 
@@ -37,26 +37,32 @@ cargo build --release
 # Uso principale
 .\target\release\tergo.exe                              # menu interattivo
 .\target\release\tergo.exe --scan                       # analisi sola lettura
+.\target\release\tergo.exe --explain                    # cosa viene protetto/escluso e perche'
+.\target\release\tergo.exe --windows                    # stato cleanmgr, Sensore memoria, Cestino, DISM, Docker
+.\target\release\tergo.exe --cleanmgr sageset:1         # configura profilo Pulizia disco una volta
+.\target\release\tergo.exe --cleanmgr sagerun:1         # esegue il profilo salvato (silenzioso)
+.\target\release\tergo.exe --storage-sense              # apre Impostazioni > Sensore memoria
 .\target\release\tergo.exe --clean                      # anteprima categorie sicure (exit 2)
 .\target\release\tergo.exe --clean --yes                # pulisce solo categorie sicure
-.\target\release\tergo.exe --clean --yes --only devcache
+.\target\release\tergo.exe --clean --yes --only devcache --dev-extra cargo,playwright --include-readonly
 .\target\release\tergo.exe --quarantine-orphans         # anteprima residui AppData
+.\target\release\tergo.exe --quarantine-shims           # anteprima shim .cmd/.bat orfani
 .\target\release\tergo.exe --sessions                   # anteprima sessioni AI concluse
 .\target\release\tergo.exe --full                       # flusso guidato con conferme SI/no
 .\target\release\tergo.exe --elevate --full             # stesso flusso con UAC
 ```
 
-Opzioni principali: `--all` (solo con `--clean`), `--only LISTA`, `--age-hours N` (24–43800, default 168), `--yes`, `--help`, `--version`. I comandi in anteprima escono con codice `2` senza modificare nulla; con `--yes` escono con `0` (tutto riuscito) o `1` (errori o voci saltate al ricontrollo).
+Opzioni principali: `--all` (solo con `--clean`), `--only LISTA`, `--dev-extra LISTA` / `--dev-all` (sottovoci extra `devcache`), `--include-readonly` (solo in `devcache`), `--recent-questionable` (voci "in forse" da 30 giorni anziché 90), `--age-hours N` (24–43800, default 168), `--explain`, `--windows`, `--cleanmgr gui|sageset[:N]|sagerun[:N]|autoclean`, `--storage-sense`, `--yes`, `--help`, `--version`. I comandi in anteprima escono con codice `2` senza modificare nulla; con `--yes` escono con `0` (tutto riuscito) o `1` (errori o voci saltate al ricontrollo).
 
 ### UI nativa GPU (opzionale)
 
 ```powershell
 # Richiede rustc >= 1.100.1 (GPUI 0.3 usa std::mem::DropGuard)
 cargo build --profile gui --features gui --bin tergo-gui
-.\target\gui\tergo-gui.exe                              # tab: clean | sessions | appdata | quarantine
+.\target\gui\tergo-gui.exe                              # tab: clean | windows | sessions | appdata | quarantine
 ```
 
-Copre le 4 schede principali (categorie, sessioni AI, residui AppData, quarantena) con conferme modali e operazioni in background. Le operazioni di servicing (`W`), `--full` e il ripristino selettivo restano nella console.
+Copre tutte le 5 schede con parità rispetto alla console: categorie con soglia d'età configurabile, sottovoci `devcache` + toggle `readonly`, diagnostica "perché protetto", **Pulizia Windows** (`cleanmgr /d`, `/sageset:1`, `/sagerun:1`, `/autoclean`, Sensore memoria, Archiviazione, Cestino, shader cache GPU, dump sistema, DISM, Delivery Optimization, Docker), sessioni AI, residui AppData (con "in forse", shim orfani ed escluse), quarantena selettiva e pulsante **Riavvia admin (UAC)**.
 
 ---
 
@@ -66,18 +72,18 @@ Copre le 4 schede principali (categorie, sessioni AI, residui AppData, quaranten
 
 | # | Chiave | Cosa tocca | Default |
 |---|---|---|---|
-| 1 | `temp` | `%LOCALAPPDATA%\Temp` oltre la soglia | sì |
+| 1 | `temp` | `%LOCALAPPDATA%\Temp` e `SquirrelTemp` oltre la soglia | sì |
 | 2 | `updater` | `%LOCALAPPDATA%\*-updater` (`installer.exe`, `current.blockmap`, `pending\`) | sì |
-| 3 | `dumps` | `CrashDumps\*.dmp` e report WER utente | sì |
-| 4 | `browser` | Cache profili Chromium/Firefox e `INetCache` (salta browser in esecuzione) | sì |
-| 5 | `devcache` | `uv`, `npm-cache`, `NuGet\v3-cache`, `electron`, `electron-builder`, `pip` | no |
+| 3 | `dumps` | `CrashDumps\*.dmp`, `CrashReportClient\*.dmp` e report WER utente | sì |
+| 4 | `browser` | Chrome/Edge/Brave/Vivaldi/Chromium/Arc/Opera/Opera GX/Firefox/LibreWolf/Waterfox/Zen/Floorp, WebView2 (`EBWebView`, a processo chiuso) e `INetCache` | sì |
+| 5 | `devcache` | Default: `uv`, `npm`, `pip`, `NuGet\v3-cache`, `electron`. Extra opt-in (`--dev-extra` / `D` / GUI): `pnpm-cache`, `yarn`, `bun`, `cargo` (solo `.crate`), `nuget-global`, `playwright` (>= 30 g), `gradle`, `go-build`, `ml-cache` | no |
 | 6 | `prefetch` | `C:\Windows\Temp` e `C:\Windows\Prefetch\*.pf` (admin; SysMain intatto) | no |
 
-### Residui AppData e quarantena (`L`, `K`, `--quarantine-orphans`)
+### Residui AppData e quarantena (`L`, `K`, `--quarantine-orphans`, `--quarantine-shims`)
 
-Invece di indovinare dal nome, incrocia più prove: registro di disinstallazione (32/64 bit), `Program Files` e `Programs`, Menu Start, pacchetti Appx/WinGet, eseguibili in `PATH` e directory CLI comuni, processi in esecuzione, app installate dentro `AppData`, cartelle progetto nelle radici dei drive fissi e `product-info.json` per Android Studio. Un comando nel `PATH` interno alla stessa cartella candidata viene ignorato, così come gli shim `.cmd/.bat` che puntano a file inesistenti.
+Invece di indovinare dal nome, incrocia più prove: registro di disinstallazione (32/64 bit), `Program Files` e `Programs`, Menu Start, pacchetti Appx/WinGet, eseguibili in `PATH` e directory CLI comuni, processi in esecuzione, app installate dentro `AppData`, cartelle progetto nelle radici dei drive fissi e `product-info.json` per **Android Studio** e **IDE JetBrains**. Un comando nel `PATH` interno alla stessa cartella candidata viene ignorato, così come gli shim `.cmd/.bat` che puntano a file mancanti su unità montate (spostabili in quarantena separatamente da `L → H`, `--quarantine-shims` o GUI).
 
-Tutto ciò che supera i controlli e ha almeno 30 giorni di inattività viene spostato in quarantena con `manifest.tsv`; i casi ambigui (produttori noti o nomi generici) finiscono tra gli "in forse" e vengono proposti uno per uno solo in `--full`. Per esclusioni personalizzate locali (senza toccare il sorgente) è possibile creare `%LOCALAPPDATA%\Tergo\esclusioni.txt` con un nome cartella per riga (`#` per commenti, case-insensitive).
+Tutto ciò che supera i controlli e ha almeno 30 giorni di inattività viene spostato in quarantena con `manifest.tsv`; i casi ambigui (produttori noti o nomi generici) finiscono tra gli "in forse" (90 giorni di default, oppure 30 con `--recent-questionable` o toggle GUI) e vengono decisi solo su scelta esplicita in `--full` o nella GUI. Per sapere *esattamente* perché ogni cartella è stata esclusa usa `--explain`, `X` nel menu, `D` dentro `L` o la sezione **Cartelle protette / escluse** nella GUI. Per esclusioni personalizzate locali (senza toccare il sorgente) è possibile creare `%LOCALAPPDATA%\Tergo\esclusioni.txt` con un nome cartella per riga (`#` per commenti, case-insensitive).
 
 ### Sessioni AI concluse (`A`, `--sessions`)
 
@@ -93,7 +99,7 @@ Una sessione è idonea solo se non attiva, ferma da oltre 24 ore (`SESSION_GRACE
 
 ### Menu console
 
-`1`–`6` attiva/disattiva categorie · `S`/`T`/`N` selezioni rapide · `I` dettaglio · `G` soglia giorni · `R` rianalizza · `P` pulisci · `L` residui AppData · `A` sessioni AI · `K` quarantena (ripristina `R` / elimina `E` con `ELIMINA`) · `F` flusso completo guidato · `W` Pulizia disco Windows (`cleanmgr`, Cestino, shader cache GPU, dump sistema/WER, DISM, Delivery Optimization, Docker) · `E` eleva UAC · `Q` esci.
+`1`–`6` attiva/disattiva categorie · `S`/`T`/`N` selezioni rapide · `I` dettaglio · `D` sottovoci `devcache` e toggle `readonly` · `X` diagnostica "perché protetto" · `G` soglia giorni · `R` rianalizza · `P` pulisci · `L` residui AppData (`D` escluse, `H` shim orfani) · `A` sessioni AI · `K` quarantena (ripristina `R` / elimina `E` con `ELIMINA`) · `F` flusso completo guidato · `W` Pulizia disco Windows (`cleanmgr` `/d`, `/sageset:1`, `/sagerun:1`, `/autoclean`, Sensore memoria `S`, Archiviazione `M`, Cestino, shader cache GPU, dump sistema/WER, DISM, Delivery Optimization, Docker) · `E` eleva UAC · `Q` esci.
 
 ---
 
@@ -131,7 +137,7 @@ tests/
 ## Test e portabilità
 
 ```powershell
-cargo test                                         # 25 unit test
+cargo test                                         # 28 unit test
 cargo clippy --all-targets -- -D warnings
 cargo clippy --features gui --bin tergo-gui -- -D warnings
 pwsh -NoProfile -File .\tests\e2e.ps1

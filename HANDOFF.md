@@ -6,7 +6,7 @@ Questo file raccoglie lo stato tecnico del repository per consentire a una nuova
 
 ## Stato del repository
 
-- **Versione**: Tergo `1.4.0` (`Cargo.toml`, `publish = false`, Rust edition 2021)
+- **Versione**: Tergo `1.5.0` (`Cargo.toml`, `publish = false`, Rust edition 2021)
 - **Branch principale**: `main`
 - **Remoto**: `https://github.com/Andrea17982/tergo`
 - **Artefatti esclusi da Git**: `/target/`, `*.pdb`, `/*.exe`, `HANDOFF.local.md`
@@ -18,16 +18,16 @@ Questo file raccoglie lo stato tecnico del repository per consentire a una nuova
 - **1.2**: menu `W` Pulizia disco di Windows (`cleanmgr`, Cestino, shader cache GPU, dump sistema/WER, `DISM`, stato Storage Sense) e fix prove PATH/shim (comandi interni alla candidata e shim `.cmd/.bat` orfani ignorati).
 - **1.3**: pulizia completa guidata `F` / `--full` in 6 fasi con conferme `SI/no` + voci `W` 6 (Delivery Optimization) e 7 (Docker prune).
 - **1.4**: pulizia facoltativa delle sessioni AI concluse (`A` / `--sessions`) via `winsqlite3.dll` dinamico (`src/sqlite.rs`), oltre alla UI nativa GPU opzionale `tergo-gui.exe` (`src/gui/main.rs`, GPUI 0.3.0, feature `gui`).
+- **1.5**: diagnostica "perché è protetto" (`--explain`, `X`, `D` in `L`, UI GUI), Pulizia disco `cleanmgr /sageset`+`/sagerun`+`/autoclean` + stato/Impostazioni Sensore memoria (`--windows`, `--cleanmgr`, `--storage-sense`, `W` `8`/`9`/`A`/`S`/`M`), `devcache` modulare con 14 sottovoci (`--dev-extra`, `--dev-all`, `D`) e `readonly` opt-in (`--include-readonly`), browser estesi (Arc, Opera/Opera GX, LibreWolf, Waterfox, Zen, Floorp, WebView2), `SquirrelTemp` e `CrashReportClient`, affinamento `orphans.rs` (token larghi rimossi, prefisso `>= 7`, IDE JetBrains via `product-info.json`, shim orfani in quarantena con `L → H` / `--quarantine-shims`, `--recent-questionable`) e parità completa in `tergo-gui.exe` (5 tab incl. `Windows`, soglia età, `devcache` modulare, "in forse" e shim interattivi, escluse, quarantena selettiva, UAC).
 
 ## Test e toolchain
 
 - Toolchain verificata: `rustc 1.100.1` / `cargo 1.100.1` (`stable-x86_64-pc-windows-msvc`). `gpui 0.3.0` richiede `rustc >= 1.100.1`.
-- Unit test: 26 `#[test]` in `src/`.
-- Script E2E isolati in `tests/`: `e2e.ps1`, `e2e-orphans.ps1`, `e2e-full.ps1`, `e2e-sessions.ps1`.
+- Unit test: 28 `#[test]` in `src/`.
+- Script E2E isolati in `tests/`: `e2e.ps1`, `e2e-orphans.ps1`, `e2e-full.ps1` (gestisce Cestino vuoto o pieno), `e2e-sessions.ps1`.
 
 ## Prossimi passi possibili
 
-- Estendere la GUI `tergo-gui.exe` (ripristino/eliminazione selettiva quarantena, stato Storage Sense).
 - Supportare eventuali formati persistenti futuri di Antigravity CLI o Copilot.
 - Opzione profilo/configurazione portabile senza `-C target-cpu=native` per release precompilate.
 

@@ -218,6 +218,9 @@ pub fn clean_system(age_hours: u64, workers: usize) -> CleanupClean {
 // Strumenti Microsoft ufficiali (avviati solo dopo conferma dell'utente)
 // ---------------------------------------------------------------------------
 
+/// Numero massimo di profilo `cleanmgr /sageset:N` / `/sagerun:N`.
+pub const MAX_CLEANMGR_PROFILE: u32 = 9999;
+
 /// Avvia l'interfaccia ufficiale di Pulizia disco di Windows sull'unità di sistema.
 pub fn launch_cleanmgr() -> Result<i32, String> {
     let system_drive = env::var("SystemDrive").unwrap_or_else(|_| "C:".to_string());
@@ -227,6 +230,86 @@ pub fn launch_cleanmgr() -> Result<i32, String> {
         .status()
         .map(|status| status.code().unwrap_or(-1))
         .map_err(|e| format!("avvio cleanmgr non riuscito: {e}"))
+}
+
+/// Apre la finestra di configurazione di `cleanmgr /sageset:N`.
+/// Windows salva le caselle scelte nel proprio registro (`StateFlagsNNNN`).
+pub fn launch_cleanmgr_sageset(profile_id: u32) -> Result<i32, String> {
+    if profile_id > MAX_CLEANMGR_PROFILE {
+        return Err(format!(
+            "profilo cleanmgr non valido ({profile_id}): usa 0-{MAX_CLEANMGR_PROFILE}"
+        ));
+    }
+    Command::new(system32("cleanmgr.exe"))
+        .arg(format!("/sageset:{profile_id}"))
+        .status()
+        .map(|status| status.code().unwrap_or(-1))
+        .map_err(|e| format!("avvio cleanmgr /sageset:{profile_id} non riuscito: {e}"))
+}
+
+/// Esegue il profilo salvato tramite `cleanmgr /sagerun:N` su tutte le unità.
+pub fn launch_cleanmgr_sagerun(profile_id: u32) -> Result<i32, String> {
+    if profile_id > MAX_CLEANMGR_PROFILE {
+        return Err(format!(
+            "profilo cleanmgr non valido ({profile_id}): usa 0-{MAX_CLEANMGR_PROFILE}"
+        ));
+    }
+    Command::new(system32("cleanmgr.exe"))
+        .arg(format!("/sagerun:{profile_id}"))
+        .status()
+        .map(|status| status.code().unwrap_or(-1))
+        .map_err(|e| format!("avvio cleanmgr /sagerun:{profile_id} non riuscito: {e}"))
+}
+
+/// Esegue `cleanmgr /autoclean` (file residui dopo upgrade di Windows).
+pub fn launch_cleanmgr_autoclean() -> Result<i32, String> {
+    Command::new(system32("cleanmgr.exe"))
+        .arg("/autoclean")
+        .status()
+        .map(|status| status.code().unwrap_or(-1))
+        .map_err(|e| format!("avvio cleanmgr /autoclean non riuscito: {e}"))
+}
+
+/// Restituisce quanti handler di Pulizia disco hanno il profilo `StateFlagsNNNN` attivo (valore 2).
+/// Solo lettura del registro.
+pub fn cleanmgr_profile_handler_count(profile_id: u32) -> usize {
+    if profile_id > MAX_CLEANMGR_PROFILE {
+        return 0;
+    }
+    let Some(root) = win::RegKey::open(
+        win::hkey_local_machine(),
+        win::VIEW_64,
+        r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\VolumeCaches",
+    ) else {
+        return 0;
+    };
+    let flag_name = format!("StateFlags{profile_id:04}");
+    let mut count = 0usize;
+    for sub in root.subkeys() {
+        if let Some(key) = root.subkey(&sub) {
+            if key.get_u32(&flag_name) == Some(2) {
+                count += 1;
+            }
+        }
+    }
+    count
+}
+
+/// Vero se il profilo `cleanmgr /sageset:N` contiene almeno una voce selezionata.
+pub fn cleanmgr_profile_configured(profile_id: u32) -> bool {
+    cleanmgr_profile_handler_count(profile_id) > 0
+}
+
+/// Apre la pagina Sensore memoria nelle Impostazioni di Windows.
+pub fn open_storage_sense_settings() -> Result<(), String> {
+    win::open_shell_uri("ms-settings:storagepolicies")
+        .map_err(|code| format!("apertura Impostazioni Sensore memoria non riuscita (codice {code})"))
+}
+
+/// Apre la pagina Archiviazione / File temporanei nelle Impostazioni di Windows.
+pub fn open_storage_settings() -> Result<(), String> {
+    win::open_shell_uri("ms-settings:storagesense")
+        .map_err(|code| format!("apertura Impostazioni Archiviazione non riuscita (codice {code})"))
 }
 
 fn run_dism(args: &[&str]) -> Result<i32, String> {

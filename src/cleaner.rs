@@ -13,6 +13,7 @@ use crate::win;
 use std::array;
 use std::env;
 use std::fs;
+use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
@@ -21,6 +22,7 @@ use std::time::{Duration, Instant, SystemTime};
 pub const MIN_AGE_HOURS: u64 = 24;
 pub const DEFAULT_AGE_HOURS: u64 = 168;
 pub const MAX_AGE_HOURS: u64 = 24 * 365 * 5;
+pub const PLAYWRIGHT_MIN_AGE_HOURS: u64 = 24 * 30;
 const MAX_DEPTH: u32 = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -96,17 +98,17 @@ impl Cat {
     pub fn description(self) -> &'static str {
         match self {
             Cat::Temp => {
-                "File e cartelle vuote in %LOCALAPPDATA%\\Temp. Quelli in uso o recenti restano."
+                "File e cartelle vuote in %LOCALAPPDATA%\\Temp e SquirrelTemp. Quelli in uso o recenti restano."
             }
             Cat::Updater => {
                 "Solo installer.exe, current.blockmap e contenuto di pending\\ dentro %LOCALAPPDATA%\\*-updater."
             }
-            Cat::Dumps => "Crash dump (*.dmp) e report WER dell'utente.",
+            Cat::Dumps => "Crash dump (*.dmp), CrashReportClient e report WER dell'utente.",
             Cat::Browser => {
-                "Cache dei profili browser supportati (saltata se il browser e' in esecuzione) e cache Internet Windows."
+                "Cache di Chrome/Edge/Brave/Vivaldi/Chromium/Arc/Opera/Firefox/LibreWolf/Waterfox/Zen/Floorp, WebView2 (a processo chiuso) e INetCache."
             }
             Cat::DevCache => {
-                "uv, npm, pip, NuGet v3, electron ed electron-builder. Si riscaricano quando servono."
+                "uv, npm, pip, NuGet v3, electron di default; extra opt-in: pnpm-cache, yarn, bun, Cargo (.crate), NuGet globali, Playwright, Gradle, go-build, cache ML."
             }
             Cat::Prefetch => {
                 "Temp di Windows e file *.pf di Prefetch (amministratore). SysMain non viene toccato."
@@ -115,12 +117,188 @@ impl Cat {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
+pub enum DevTarget {
+    Uv = 0,
+    Npm = 1,
+    Pip = 2,
+    NuGetHttp = 3,
+    Electron = 4,
+    PnpmCache = 5,
+    Yarn = 6,
+    Bun = 7,
+    Cargo = 8,
+    NuGetGlobal = 9,
+    Playwright = 10,
+    Gradle = 11,
+    GoBuild = 12,
+    MlCache = 13,
+}
+
+pub const DEV_TARGET_COUNT: usize = 14;
+
+pub const DEV_TARGETS: [DevTarget; DEV_TARGET_COUNT] = [
+    DevTarget::Uv,
+    DevTarget::Npm,
+    DevTarget::Pip,
+    DevTarget::NuGetHttp,
+    DevTarget::Electron,
+    DevTarget::PnpmCache,
+    DevTarget::Yarn,
+    DevTarget::Bun,
+    DevTarget::Cargo,
+    DevTarget::NuGetGlobal,
+    DevTarget::Playwright,
+    DevTarget::Gradle,
+    DevTarget::GoBuild,
+    DevTarget::MlCache,
+];
+
+impl DevTarget {
+    pub fn idx(self) -> usize {
+        self as usize
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            DevTarget::Uv => "uv",
+            DevTarget::Npm => "npm",
+            DevTarget::Pip => "pip",
+            DevTarget::NuGetHttp => "nuget-http",
+            DevTarget::Electron => "electron",
+            DevTarget::PnpmCache => "pnpm-cache",
+            DevTarget::Yarn => "yarn",
+            DevTarget::Bun => "bun",
+            DevTarget::Cargo => "cargo",
+            DevTarget::NuGetGlobal => "nuget-global",
+            DevTarget::Playwright => "playwright",
+            DevTarget::Gradle => "gradle",
+            DevTarget::GoBuild => "go-build",
+            DevTarget::MlCache => "ml-cache",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            DevTarget::Uv => "uv cache",
+            DevTarget::Npm => "npm-cache",
+            DevTarget::Pip => "pip cache",
+            DevTarget::NuGetHttp => "NuGet v3-cache",
+            DevTarget::Electron => "Electron / builder",
+            DevTarget::PnpmCache => "pnpm cache",
+            DevTarget::Yarn => "Yarn cache",
+            DevTarget::Bun => "Bun install cache",
+            DevTarget::Cargo => "Cargo (.crate)",
+            DevTarget::NuGetGlobal => "NuGet pacchetti globali",
+            DevTarget::Playwright => "Playwright browser",
+            DevTarget::Gradle => "Gradle caches",
+            DevTarget::GoBuild => "Go build cache",
+            DevTarget::MlCache => "Cache ML (HF/Torch/mpl)",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            DevTarget::Uv => "%LOCALAPPDATA%\\uv\\cache",
+            DevTarget::Npm => "%LOCALAPPDATA%\\npm-cache",
+            DevTarget::Pip => "%LOCALAPPDATA%\\pip\\Cache",
+            DevTarget::NuGetHttp => "%LOCALAPPDATA%\\NuGet\\v3-cache",
+            DevTarget::Electron => "%LOCALAPPDATA%\\electron e electron-builder Cache",
+            DevTarget::PnpmCache => "%LOCALAPPDATA%\\pnpm-cache (non tocca lo store hardlink)",
+            DevTarget::Yarn => "%LOCALAPPDATA%\\Yarn\\Cache",
+            DevTarget::Bun => "%USERPROFILE%\\.bun\\install\\cache",
+            DevTarget::Cargo => "%USERPROFILE%\\.cargo\\registry\\cache (solo .crate, mai src/bin)",
+            DevTarget::NuGetGlobal => "%USERPROFILE%\\.nuget\\packages (riscaricabile)",
+            DevTarget::Playwright => "%LOCALAPPDATA%\\ms-playwright (soglia minima 30 giorni)",
+            DevTarget::Gradle => "%USERPROFILE%\\.gradle\\caches",
+            DevTarget::GoBuild => "%LOCALAPPDATA%\\go-build",
+            DevTarget::MlCache => "%USERPROFILE%\\.cache\\{huggingface,torch,matplotlib}",
+        }
+    }
+
+    pub fn default_selected(self) -> bool {
+        matches!(
+            self,
+            DevTarget::Uv
+                | DevTarget::Npm
+                | DevTarget::Pip
+                | DevTarget::NuGetHttp
+                | DevTarget::Electron
+        )
+    }
+
+    pub fn min_age_hours(self) -> u64 {
+        match self {
+            DevTarget::Playwright => PLAYWRIGHT_MIN_AGE_HOURS,
+            _ => MIN_AGE_HOURS,
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<DevTarget> {
+        let needle = text.trim();
+        DEV_TARGETS
+            .iter()
+            .copied()
+            .find(|t| t.key().eq_ignore_ascii_case(needle))
+    }
+}
+
+pub fn default_dev_selection() -> [bool; DEV_TARGET_COUNT] {
+    let mut sel = [false; DEV_TARGET_COUNT];
+    for t in DEV_TARGETS {
+        sel[t.idx()] = t.default_selected();
+    }
+    sel
+}
+
+pub fn all_dev_selection() -> [bool; DEV_TARGET_COUNT] {
+    [true; DEV_TARGET_COUNT]
+}
+
+#[derive(Clone, Debug)]
+pub struct CleanOptions {
+    pub dev_targets: [bool; DEV_TARGET_COUNT],
+    /// Sblocca e rimuove i file readonly solo dentro `Cat::DevCache` dopo conferma.
+    pub unlock_readonly_devcache: bool,
+}
+
+impl Default for CleanOptions {
+    fn default() -> Self {
+        Self {
+            dev_targets: default_dev_selection(),
+            unlock_readonly_devcache: false,
+        }
+    }
+}
+
+#[derive(Default, Debug, Clone)]
+pub struct DevTargetStat {
+    pub present: bool,
+    pub eligible_files: u64,
+    pub eligible_bytes: u64,
+    pub protected_files: u64,
+    pub protected_bytes: u64,
+    pub readonly_files: u64,
+    pub readonly_bytes: u64,
+    pub errors: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct SkippedRoot {
+    pub cat: Cat,
+    pub label: String,
+    pub reason: String,
+}
+
 #[derive(Default, Debug, Clone)]
 pub struct ScanCat {
     pub eligible_files: u64,
     pub eligible_bytes: u64,
     pub protected_files: u64,
     pub protected_bytes: u64,
+    pub readonly_files: u64,
+    pub readonly_bytes: u64,
     pub errors: u64,
 }
 
@@ -139,7 +317,9 @@ pub struct CleanCat {
 #[derive(Debug, Clone)]
 pub struct ScanReport {
     pub cats: [ScanCat; 6],
+    pub dev_targets: [DevTargetStat; DEV_TARGET_COUNT],
     pub notes: [Vec<String>; 6],
+    pub skipped_roots: Vec<SkippedRoot>,
     pub orphans: Vec<win::OrphanEntry>,
 }
 
@@ -178,11 +358,16 @@ struct RootSpec {
     rule: Rule,
     remove_root_if_empty: bool,
     flatten: bool,
+    dev_target: Option<DevTarget>,
+    min_age: Option<Duration>,
+    allow_unlock_readonly: bool,
 }
 
 struct Prep {
     roots: Vec<RootSpec>,
     notes: [Vec<String>; 6],
+    skipped_roots: Vec<SkippedRoot>,
+    dev_present: [bool; DEV_TARGET_COUNT],
 }
 
 #[derive(Clone, Debug)]
@@ -190,6 +375,9 @@ struct Task {
     cat: Cat,
     path: PathBuf,
     rule: Rule,
+    dev_target: Option<DevTarget>,
+    min_age: Option<Duration>,
+    allow_unlock_readonly: bool,
 }
 
 struct Shell {
@@ -214,6 +402,15 @@ struct Plan {
 struct Ctx {
     now: SystemTime,
     age: Duration,
+}
+
+impl Ctx {
+    fn effective_age(&self, min_age: Option<Duration>) -> Duration {
+        match min_age {
+            Some(min) if min > self.age => min,
+            _ => self.age,
+        }
+    }
 }
 
 fn env_path(name: &str) -> Option<PathBuf> {
@@ -255,6 +452,19 @@ fn file_allowed(rule: Rule, path: &Path) -> bool {
     }
 }
 
+fn make_root(cat: Cat, path: PathBuf, rule: Rule, remove_root_if_empty: bool, flatten: bool) -> RootSpec {
+    RootSpec {
+        cat,
+        path,
+        rule,
+        remove_root_if_empty,
+        flatten,
+        dev_target: None,
+        min_age: None,
+        allow_unlock_readonly: false,
+    }
+}
+
 fn add_root(
     roots: &mut Vec<RootSpec>,
     cat: Cat,
@@ -264,13 +474,36 @@ fn add_root(
     flatten: bool,
 ) -> bool {
     if is_real_dir(&path) {
-        roots.push(RootSpec {
-            cat,
+        roots.push(make_root(cat, path, rule, remove_root_if_empty, flatten));
+        true
+    } else {
+        false
+    }
+}
+
+fn add_dev_root(
+    prep: &mut Prep,
+    target: DevTarget,
+    path: PathBuf,
+    unlock_readonly: bool,
+) -> bool {
+    if is_real_dir(&path) {
+        let min_age = if target.min_age_hours() > MIN_AGE_HOURS {
+            Some(Duration::from_secs(target.min_age_hours() * 3600))
+        } else {
+            None
+        };
+        prep.roots.push(RootSpec {
+            cat: Cat::DevCache,
             path,
-            rule,
-            remove_root_if_empty,
-            flatten,
+            rule: Rule::All,
+            remove_root_if_empty: false,
+            flatten: true,
+            dev_target: Some(target),
+            min_age,
+            allow_unlock_readonly: unlock_readonly,
         });
+        prep.dev_present[target.idx()] = true;
         true
     } else {
         false
@@ -287,32 +520,44 @@ fn add_root_noted(
     flatten: bool,
 ) {
     if is_real_dir(&path) {
-        prep.roots.push(RootSpec {
-            cat,
-            path,
-            rule,
-            remove_root_if_empty,
-            flatten,
-        });
+        prep.roots.push(make_root(cat, path, rule, remove_root_if_empty, flatten));
         return;
     }
     match fs::symlink_metadata(&path) {
         Ok(meta) if win::is_reparse(&meta) => {
-            prep.notes[cat.idx()].push(format!("{label}: collegamento/junction ignorato"));
+            let reason = "collegamento/junction ignorato".to_string();
+            prep.notes[cat.idx()].push(format!("{label}: {reason}"));
+            prep.skipped_roots.push(SkippedRoot {
+                cat,
+                label: label.to_string(),
+                reason,
+            });
         }
         Ok(meta) if !meta.is_dir() => {
-            prep.notes[cat.idx()].push(format!("{label}: non e' una cartella, ignorato"));
+            let reason = "non e' una cartella, ignorato".to_string();
+            prep.notes[cat.idx()].push(format!("{label}: {reason}"));
+            prep.skipped_roots.push(SkippedRoot {
+                cat,
+                label: label.to_string(),
+                reason,
+            });
         }
         Ok(_) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-            prep.notes[cat.idx()].push(format!("{label}: accesso negato"));
+            let reason = "accesso negato".to_string();
+            prep.notes[cat.idx()].push(format!("{label}: {reason}"));
+            prep.skipped_roots.push(SkippedRoot {
+                cat,
+                label: label.to_string(),
+                reason,
+            });
         }
         Err(_) => {}
     }
 }
 
-const CHROMIUM_BROWSERS: [(&str, &[&str], &str); 5] = [
+const CHROMIUM_BROWSERS: [(&str, &[&str], &str); 6] = [
     ("Chrome", &["Google", "Chrome", "User Data"], "chrome.exe"),
     ("Edge", &["Microsoft", "Edge", "User Data"], "msedge.exe"),
     (
@@ -322,6 +567,24 @@ const CHROMIUM_BROWSERS: [(&str, &[&str], &str); 5] = [
     ),
     ("Vivaldi", &["Vivaldi", "User Data"], "vivaldi.exe"),
     ("Chromium", &["Chromium", "User Data"], "chromium.exe"),
+    ("Arc", &["Arc", "User Data"], "arc.exe"),
+];
+
+const OPERA_BROWSERS: [(&str, &[&str], &str); 2] = [
+    ("Opera", &["Opera Software", "Opera Stable"], "opera.exe"),
+    (
+        "Opera GX",
+        &["Opera Software", "Opera GX Stable"],
+        "opera.exe",
+    ),
+];
+
+const GECKO_BROWSERS: [(&str, &[&str], &str); 5] = [
+    ("Firefox", &["Mozilla", "Firefox", "Profiles"], "firefox.exe"),
+    ("LibreWolf", &["LibreWolf", "Profiles"], "librewolf.exe"),
+    ("Waterfox", &["Waterfox", "Profiles"], "waterfox.exe"),
+    ("Zen", &["zen", "Profiles"], "zen.exe"),
+    ("Floorp", &["Floorp", "Profiles"], "floorp.exe"),
 ];
 
 const CHROMIUM_PROFILE_CACHES: [&str; 8] = [
@@ -337,27 +600,103 @@ const CHROMIUM_PROFILE_CACHES: [&str; 8] = [
 
 const CHROMIUM_BASE_CACHES: [&str; 3] = ["ShaderCache", "GrShaderCache", "GraphiteDawnCache"];
 
-fn collect_prep(admin: bool) -> Prep {
+fn add_chromium_user_data_roots(roots: &mut Vec<RootSpec>, base: &Path) {
+    for leaf in CHROMIUM_BASE_CACHES {
+        add_root(roots, Cat::Browser, base.join(leaf), Rule::All, false, true);
+    }
+    let Ok(profiles) = fs::read_dir(base) else {
+        return;
+    };
+    for profile in profiles.flatten() {
+        let profile_path = profile.path();
+        if !is_real_dir(&profile_path) {
+            continue;
+        }
+        for leaf in CHROMIUM_PROFILE_CACHES {
+            add_root(
+                roots,
+                Cat::Browser,
+                profile_path.join(leaf),
+                Rule::All,
+                false,
+                true,
+            );
+        }
+    }
+}
+
+fn add_webview2_profile_roots(roots: &mut Vec<RootSpec>, eb_base: &Path) {
+    for leaf in CHROMIUM_BASE_CACHES {
+        add_root(roots, Cat::Browser, eb_base.join(leaf), Rule::All, false, true);
+    }
+    let Ok(entries) = fs::read_dir(eb_base) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if name != "default" && !name.starts_with("profile ") {
+            continue;
+        }
+        let profile_path = entry.path();
+        if !is_real_dir(&profile_path) {
+            continue;
+        }
+        for leaf in CHROMIUM_PROFILE_CACHES {
+            add_root(
+                roots,
+                Cat::Browser,
+                profile_path.join(leaf),
+                Rule::All,
+                false,
+                true,
+            );
+        }
+    }
+}
+
+fn collect_prep(admin: bool, opts: &CleanOptions) -> Prep {
     let mut prep = Prep {
         roots: Vec::new(),
         notes: empty_array(),
+        skipped_roots: Vec::new(),
+        dev_present: [false; DEV_TARGET_COUNT],
     };
 
     let Some(local) = env_path("LOCALAPPDATA") else {
-        prep.notes[Cat::Temp.idx()].push("LOCALAPPDATA non disponibile: pulizia annullata".into());
+        let reason = "LOCALAPPDATA non disponibile: pulizia annullata".to_string();
+        prep.notes[Cat::Temp.idx()].push(reason.clone());
+        prep.skipped_roots.push(SkippedRoot {
+            cat: Cat::Temp,
+            label: "LOCALAPPDATA".into(),
+            reason,
+        });
         return prep;
     };
     if !is_real_dir(&local) {
-        prep.notes[Cat::Temp.idx()].push("LOCALAPPDATA non valida: pulizia annullata".into());
+        let reason = "LOCALAPPDATA non valida: pulizia annullata".to_string();
+        prep.notes[Cat::Temp.idx()].push(reason.clone());
+        prep.skipped_roots.push(SkippedRoot {
+            cat: Cat::Temp,
+            label: "LOCALAPPDATA".into(),
+            reason,
+        });
         return prep;
     }
 
-    // 1. Temp utente: esclusivamente %LOCALAPPDATA%\Temp.
+    // 1. Temp utente: %LOCALAPPDATA%\Temp e SquirrelTemp.
     add_root_noted(
         &mut prep,
         "Temp utente",
         Cat::Temp,
         local.join("Temp"),
+        Rule::All,
+        false,
+        false,
+    );
+    add_root(
+        &mut prep.roots,
+        Cat::Temp,
+        local.join("SquirrelTemp"),
         Rule::All,
         false,
         false,
@@ -378,19 +717,26 @@ fn collect_prep(admin: bool) -> Prep {
                 let path = entry.path();
                 match fs::symlink_metadata(&path) {
                     Ok(meta) if meta.is_dir() && !win::is_reparse(&meta) => {
-                        prep.roots.push(RootSpec {
-                            cat: Cat::Updater,
+                        prep.roots.push(make_root(
+                            Cat::Updater,
                             path,
-                            rule: Rule::Updater,
-                            remove_root_if_empty: true,
-                            flatten: false,
-                        });
+                            Rule::Updater,
+                            true,
+                            false,
+                        ));
                         updater_count += 1;
                     }
                     Ok(_) => {}
-                    Err(_) => prep.notes[Cat::Updater.idx()].push(format!(
-                        "Cartella {name_str}: non accessibile, ignorata"
-                    )),
+                    Err(_) => {
+                        let reason = "non accessibile, ignorata".to_string();
+                        prep.notes[Cat::Updater.idx()]
+                            .push(format!("Cartella {name_str}: {reason}"));
+                        prep.skipped_roots.push(SkippedRoot {
+                            cat: Cat::Updater,
+                            label: name_str.to_string(),
+                            reason,
+                        });
+                    }
                 }
             }
         }
@@ -413,6 +759,14 @@ fn collect_prep(admin: bool) -> Prep {
         false,
         false,
     );
+    add_root(
+        &mut prep.roots,
+        Cat::Dumps,
+        local.join("CrashReportClient"),
+        Rule::Extension("dmp"),
+        false,
+        false,
+    );
     for wer_leaf in ["ReportArchive", "ReportQueue"] {
         add_root(
             &mut prep.roots,
@@ -424,12 +778,16 @@ fn collect_prep(admin: bool) -> Prep {
         );
     }
 
-    // 4. Cache browser e cache Internet Windows.
+    // 4. Cache browser, WebView2 e cache Internet Windows.
     let processes = win::running_processes();
     if processes.is_none() {
-        prep.notes[Cat::Browser.idx()].push(
-            "Elenco processi non disponibile: cache browser saltate per sicurezza".into(),
-        );
+        let reason = "elenco processi non disponibile: cache browser saltate per sicurezza".to_string();
+        prep.notes[Cat::Browser.idx()].push(reason.clone());
+        prep.skipped_roots.push(SkippedRoot {
+            cat: Cat::Browser,
+            label: "Browser / WebView2".into(),
+            reason,
+        });
     }
     if let Some(ref procs) = processes {
         for (browser, components, process_name) in CHROMIUM_BROWSERS {
@@ -440,51 +798,92 @@ fn collect_prep(admin: bool) -> Prep {
                 continue;
             }
             if procs.contains(process_name) {
-                prep.notes[Cat::Browser.idx()].push(format!(
-                    "{browser} in esecuzione: cache saltata (chiudilo e rilancia l'analisi)"
-                ));
+                let reason = format!("processo {process_name} in esecuzione (chiudilo e rilancia)");
+                prep.notes[Cat::Browser.idx()].push(format!("{browser} in esecuzione: cache saltata"));
+                prep.skipped_roots.push(SkippedRoot {
+                    cat: Cat::Browser,
+                    label: browser.to_string(),
+                    reason,
+                });
                 continue;
             }
-            for leaf in CHROMIUM_BASE_CACHES {
-                add_root(
-                    &mut prep.roots,
-                    Cat::Browser,
-                    base.join(leaf),
-                    Rule::All,
-                    false,
-                    true,
-                );
-            }
-            let Ok(profiles) = fs::read_dir(&base) else {
+            add_chromium_user_data_roots(&mut prep.roots, &base);
+        }
+
+        // Opera / Opera GX: usano sia %LOCALAPPDATA% (cache) che %APPDATA% (profilo).
+        let roaming = env_path("APPDATA");
+        let opera_running = procs.contains("opera.exe");
+        for (browser, components, process_name) in OPERA_BROWSERS {
+            let local_base = components
+                .iter()
+                .fold(local.clone(), |acc, part| acc.join(*part));
+            let roaming_base = roaming
+                .as_ref()
+                .map(|r| components.iter().fold(r.clone(), |acc, part| acc.join(*part)));
+            let local_ok = is_real_dir(&local_base);
+            let roaming_ok = roaming_base.as_ref().map(|p| is_real_dir(p)).unwrap_or(false);
+            if !local_ok && !roaming_ok {
                 continue;
-            };
-            for profile in profiles.flatten() {
-                let profile_path = profile.path();
-                if !is_real_dir(&profile_path) {
-                    continue;
-                }
+            }
+            if opera_running {
+                let reason = format!("processo {process_name} in esecuzione (chiudilo e rilancia)");
+                prep.notes[Cat::Browser.idx()].push(format!("{browser} in esecuzione: cache saltata"));
+                prep.skipped_roots.push(SkippedRoot {
+                    cat: Cat::Browser,
+                    label: browser.to_string(),
+                    reason,
+                });
+                continue;
+            }
+            if local_ok {
                 for leaf in CHROMIUM_PROFILE_CACHES {
                     add_root(
                         &mut prep.roots,
                         Cat::Browser,
-                        profile_path.join(leaf),
+                        local_base.join(leaf),
                         Rule::All,
                         false,
                         true,
                     );
                 }
+                add_chromium_user_data_roots(&mut prep.roots, &local_base);
+            }
+            if let Some(ref rb) = roaming_base {
+                if roaming_ok {
+                    for leaf in CHROMIUM_PROFILE_CACHES {
+                        add_root(
+                            &mut prep.roots,
+                            Cat::Browser,
+                            rb.join(leaf),
+                            Rule::All,
+                            false,
+                            true,
+                        );
+                    }
+                    add_chromium_user_data_roots(&mut prep.roots, rb);
+                }
             }
         }
 
-        let firefox_profiles = local
-            .join("Mozilla")
-            .join("Firefox")
-            .join("Profiles");
-        if is_real_dir(&firefox_profiles) {
-            if procs.contains("firefox.exe") {
-                prep.notes[Cat::Browser.idx()]
-                    .push("Firefox in esecuzione: cache saltata".into());
-            } else if let Ok(profiles) = fs::read_dir(&firefox_profiles) {
+        // Browser Gecko: Firefox, LibreWolf, Waterfox, Zen, Floorp.
+        for (browser, components, process_name) in GECKO_BROWSERS {
+            let profiles_dir = components
+                .iter()
+                .fold(local.clone(), |acc, part| acc.join(*part));
+            if !is_real_dir(&profiles_dir) {
+                continue;
+            }
+            if procs.contains(process_name) {
+                let reason = format!("processo {process_name} in esecuzione (chiudilo e rilancia)");
+                prep.notes[Cat::Browser.idx()].push(format!("{browser} in esecuzione: cache saltata"));
+                prep.skipped_roots.push(SkippedRoot {
+                    cat: Cat::Browser,
+                    label: browser.to_string(),
+                    reason,
+                });
+                continue;
+            }
+            if let Ok(profiles) = fs::read_dir(&profiles_dir) {
                 for profile in profiles.flatten() {
                     let profile_path = profile.path();
                     if !is_real_dir(&profile_path) {
@@ -501,6 +900,37 @@ fn collect_prep(admin: bool) -> Prep {
                 }
             }
         }
+
+        // WebView2 (EBWebView) di app in %LOCALAPPDATA%\*\EBWebView.
+        let mut eb_found = 0usize;
+        if let Ok(rd) = fs::read_dir(&local) {
+            let webview_running = procs.contains("msedgewebview2.exe");
+            for entry in rd.flatten() {
+                let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                if matches!(name.as_str(), "temp" | "packages" | "tergo" | "microsoft") {
+                    continue;
+                }
+                let eb = entry.path().join("EBWebView");
+                if !is_real_dir(&eb) {
+                    continue;
+                }
+                eb_found += 1;
+                if !webview_running {
+                    add_webview2_profile_roots(&mut prep.roots, &eb);
+                }
+            }
+            if eb_found > 0 && webview_running {
+                let reason = format!(
+                    "msedgewebview2.exe in esecuzione ({eb_found} cartelle EBWebView saltate)"
+                );
+                prep.notes[Cat::Browser.idx()].push(format!("WebView2: {reason}"));
+                prep.skipped_roots.push(SkippedRoot {
+                    cat: Cat::Browser,
+                    label: "WebView2 (EBWebView)".into(),
+                    reason,
+                });
+            }
+        }
     }
     add_root(
         &mut prep.roots,
@@ -514,29 +944,103 @@ fn collect_prep(admin: bool) -> Prep {
         true,
     );
 
-    // 5. Cache sviluppatore rigenerabili (opzionali, mai automatiche).
-    let dev_roots: [&[&str]; 6] = [
-        &["uv", "cache"],
-        &["npm-cache"],
-        &["NuGet", "v3-cache"],
-        &["electron", "Cache"],
-        &["electron-builder", "Cache"],
-        &["pip", "Cache"],
-    ];
-    let mut dev_count = 0usize;
-    for components in dev_roots {
-        let path = components
-            .iter()
-            .fold(local.clone(), |acc, part| acc.join(*part));
-        if add_root(&mut prep.roots, Cat::DevCache, path, Rule::All, false, true) {
-            dev_count += 1;
+    // 5. Cache sviluppatore rigenerabili (opzionali, modulari per sottovoce).
+    let unlock = opts.unlock_readonly_devcache;
+    let user_profile = env_path("USERPROFILE").filter(|p| is_real_dir(p));
+    add_dev_root(&mut prep, DevTarget::Uv, local.join("uv").join("cache"), unlock);
+    add_dev_root(&mut prep, DevTarget::Npm, local.join("npm-cache"), unlock);
+    add_dev_root(&mut prep, DevTarget::Pip, local.join("pip").join("Cache"), unlock);
+    add_dev_root(
+        &mut prep,
+        DevTarget::NuGetHttp,
+        local.join("NuGet").join("v3-cache"),
+        unlock,
+    );
+    add_dev_root(
+        &mut prep,
+        DevTarget::Electron,
+        local.join("electron").join("Cache"),
+        unlock,
+    );
+    add_dev_root(
+        &mut prep,
+        DevTarget::Electron,
+        local.join("electron-builder").join("Cache"),
+        unlock,
+    );
+    add_dev_root(
+        &mut prep,
+        DevTarget::PnpmCache,
+        local.join("pnpm-cache"),
+        unlock,
+    );
+    add_dev_root(
+        &mut prep,
+        DevTarget::Yarn,
+        local.join("Yarn").join("Cache"),
+        unlock,
+    );
+    add_dev_root(
+        &mut prep,
+        DevTarget::Playwright,
+        local.join("ms-playwright"),
+        unlock,
+    );
+    add_dev_root(
+        &mut prep,
+        DevTarget::GoBuild,
+        local.join("go-build"),
+        unlock,
+    );
+    if let Some(ref home) = user_profile {
+        add_dev_root(
+            &mut prep,
+            DevTarget::Bun,
+            home.join(".bun").join("install").join("cache"),
+            unlock,
+        );
+        add_dev_root(
+            &mut prep,
+            DevTarget::Cargo,
+            home.join(".cargo").join("registry").join("cache"),
+            unlock,
+        );
+        add_dev_root(
+            &mut prep,
+            DevTarget::NuGetGlobal,
+            home.join(".nuget").join("packages"),
+            unlock,
+        );
+        add_dev_root(
+            &mut prep,
+            DevTarget::Gradle,
+            home.join(".gradle").join("caches"),
+            unlock,
+        );
+        for leaf in ["huggingface", "torch", "matplotlib"] {
+            add_dev_root(
+                &mut prep,
+                DevTarget::MlCache,
+                home.join(".cache").join(leaf),
+                unlock,
+            );
         }
     }
-    if dev_count > 0 {
-        prep.notes[Cat::DevCache.idx()].push(
-            "Esclusi di proposito: Cargo, Playwright, Unity, Docker, pacchetti NuGet globali".into(),
-        );
+    let disabled_present: Vec<&str> = DEV_TARGETS
+        .iter()
+        .filter(|t| prep.dev_present[t.idx()] && !opts.dev_targets[t.idx()])
+        .map(|t| t.key())
+        .collect();
+    if !disabled_present.is_empty() {
+        prep.notes[Cat::DevCache.idx()].push(format!(
+            "Sottovoci extra opt-in non selezionate: {} (selezionabili con --dev-extra / D / GUI)",
+            disabled_present.join(", ")
+        ));
     }
+    prep.notes[Cat::DevCache.idx()].push(
+        "Mai toccati: Cargo src/bin, store hardlink pnpm, Maven .m2/repository, Unity progetti, Docker volumi"
+            .into(),
+    );
 
     // 6. Temp di sistema e Prefetch: solo con privilegi elevati.
     if admin {
@@ -564,8 +1068,13 @@ fn collect_prep(admin: bool) -> Prep {
         prep.notes[Cat::Prefetch.idx()]
             .push("Solo Temp di Windows e *.pf; SysMain non viene modificato".into());
     } else {
-        prep.notes[Cat::Prefetch.idx()]
-            .push("Richiede amministratore: premi E (UAC) per abilitarla".into());
+        let reason = "richiede amministratore (usa E / --elevate)".to_string();
+        prep.notes[Cat::Prefetch.idx()].push(format!("Richiede amministratore: {reason}"));
+        prep.skipped_roots.push(SkippedRoot {
+            cat: Cat::Prefetch,
+            label: "Temp di Windows / Prefetch".into(),
+            reason,
+        });
     }
 
     prep
@@ -584,6 +1093,9 @@ fn updater_task(cat: Cat, path: &Path) -> Option<Task> {
             cat,
             path: path.to_path_buf(),
             rule: Rule::All,
+            dev_target: None,
+            min_age: None,
+            allow_unlock_readonly: false,
         })
     } else {
         None
@@ -599,6 +1111,10 @@ fn plan(roots: &[RootSpec], now: SystemTime, age: Duration) -> Plan {
     };
     for root in roots {
         let cat_idx = root.cat.idx();
+        let eff_age = match root.min_age {
+            Some(min) if min > age => min,
+            _ => age,
+        };
         let root_meta = match fs::symlink_metadata(&root.path) {
             Ok(meta) => meta,
             Err(e) => {
@@ -616,7 +1132,7 @@ fn plan(roots: &[RootSpec], now: SystemTime, age: Duration) -> Plan {
             plan.roots_final.push(RootFinal {
                 cat: root.cat,
                 path: root.path.clone(),
-                old: is_old(&root_meta, now, age),
+                old: is_old(&root_meta, now, eff_age),
             });
         }
         let rd = match fs::read_dir(&root.path) {
@@ -658,10 +1174,13 @@ fn plan(roots: &[RootSpec], now: SystemTime, age: Duration) -> Plan {
                         cat: root.cat,
                         path,
                         rule: root.rule,
+                        dev_target: root.dev_target,
+                        min_age: root.min_age,
+                        allow_unlock_readonly: root.allow_unlock_readonly,
                     });
                     continue;
                 }
-                let dir_old = is_old(&meta, now, age);
+                let dir_old = is_old(&meta, now, eff_age);
                 match fs::read_dir(&path) {
                     Ok(inner) => {
                         let mut had_error = false;
@@ -671,6 +1190,9 @@ fn plan(roots: &[RootSpec], now: SystemTime, age: Duration) -> Plan {
                                     cat: root.cat,
                                     path: child.path(),
                                     rule: root.rule,
+                                    dev_target: root.dev_target,
+                                    min_age: root.min_age,
+                                    allow_unlock_readonly: root.allow_unlock_readonly,
                                 }),
                                 Err(_) => had_error = true,
                             }
@@ -690,6 +1212,9 @@ fn plan(roots: &[RootSpec], now: SystemTime, age: Duration) -> Plan {
                             cat: root.cat,
                             path,
                             rule: root.rule,
+                            dev_target: root.dev_target,
+                            min_age: root.min_age,
+                            allow_unlock_readonly: root.allow_unlock_readonly,
                         });
                     }
                 }
@@ -698,6 +1223,9 @@ fn plan(roots: &[RootSpec], now: SystemTime, age: Duration) -> Plan {
                     cat: root.cat,
                     path,
                     rule: root.rule,
+                    dev_target: root.dev_target,
+                    min_age: root.min_age,
+                    allow_unlock_readonly: root.allow_unlock_readonly,
                 });
             }
         }
@@ -705,7 +1233,14 @@ fn plan(roots: &[RootSpec], now: SystemTime, age: Duration) -> Plan {
     plan
 }
 
-fn scan_entry(path: &Path, rule: Rule, ctx: &Ctx, depth: u32, st: &mut ScanCat) {
+fn scan_entry(
+    path: &Path,
+    rule: Rule,
+    ctx: &Ctx,
+    min_age: Option<Duration>,
+    depth: u32,
+    st: &mut ScanCat,
+) {
     if depth > MAX_DEPTH {
         st.errors += 1;
         return;
@@ -727,9 +1262,14 @@ fn scan_entry(path: &Path, rule: Rule, ctx: &Ctx, depth: u32, st: &mut ScanCat) 
         if !file_allowed(rule, path) {
             return;
         }
-        if is_old(&meta, ctx.now, ctx.age) {
+        let eff_age = ctx.effective_age(min_age);
+        if is_old(&meta, ctx.now, eff_age) {
             st.eligible_files += 1;
             st.eligible_bytes += meta.len();
+            if meta.file_attributes() & win::FILE_ATTRIBUTE_READONLY != 0 {
+                st.readonly_files += 1;
+                st.readonly_bytes += meta.len();
+            }
         } else {
             st.protected_files += 1;
             st.protected_bytes += meta.len();
@@ -739,7 +1279,7 @@ fn scan_entry(path: &Path, rule: Rule, ctx: &Ctx, depth: u32, st: &mut ScanCat) 
             Ok(rd) => {
                 for entry in rd {
                     match entry {
-                        Ok(entry) => scan_entry(&entry.path(), rule, ctx, depth + 1, st),
+                        Ok(entry) => scan_entry(&entry.path(), rule, ctx, min_age, depth + 1, st),
                         Err(_) => st.errors += 1,
                     }
                 }
@@ -777,7 +1317,15 @@ fn remove_empty_dir(path: &Path, st: &mut CleanCat) -> bool {
 }
 
 /// Ritorna `true` se il percorso non esiste piu' (cancellato o gia' assente).
-fn clean_entry(path: &Path, rule: Rule, ctx: &Ctx, depth: u32, st: &mut CleanCat) -> bool {
+fn clean_entry(
+    path: &Path,
+    rule: Rule,
+    ctx: &Ctx,
+    min_age: Option<Duration>,
+    allow_unlock_readonly: bool,
+    depth: u32,
+    st: &mut CleanCat,
+) -> bool {
     if depth > MAX_DEPTH {
         st.errors += 1;
         return false;
@@ -795,17 +1343,28 @@ fn clean_entry(path: &Path, rule: Rule, ctx: &Ctx, depth: u32, st: &mut CleanCat
     if win::is_reparse(&meta) {
         return false;
     }
+    let eff_age = ctx.effective_age(min_age);
     let file_type = meta.file_type();
     if file_type.is_file() {
         if !file_allowed(rule, path) {
             return false;
         }
-        if !is_old(&meta, ctx.now, ctx.age) {
+        if !is_old(&meta, ctx.now, eff_age) {
             st.protected_files += 1;
             st.protected_bytes += meta.len();
             return false;
         }
-        match win::delete_file_safe(path) {
+        let outcome = match win::delete_file_safe(path) {
+            win::DeleteOutcome::ReadOnly if allow_unlock_readonly => {
+                if win::clear_readonly(path) {
+                    win::delete_file_safe(path)
+                } else {
+                    win::DeleteOutcome::ReadOnly
+                }
+            }
+            other => other,
+        };
+        match outcome {
             win::DeleteOutcome::Deleted => {
                 st.deleted_files += 1;
                 st.deleted_bytes += meta.len();
@@ -829,7 +1388,7 @@ fn clean_entry(path: &Path, rule: Rule, ctx: &Ctx, depth: u32, st: &mut CleanCat
     } else if file_type.is_dir() {
         // Va letto PRIMA di modificare il contenuto: cancellando un figlio la
         // data di modifica della cartella diventerebbe "adesso".
-        let dir_old = is_old(&meta, ctx.now, ctx.age);
+        let dir_old = is_old(&meta, ctx.now, eff_age);
         let rd = match fs::read_dir(path) {
             Ok(rd) => rd,
             Err(_) => {
@@ -843,7 +1402,15 @@ fn clean_entry(path: &Path, rule: Rule, ctx: &Ctx, depth: u32, st: &mut CleanCat
             match entry {
                 Ok(entry) => {
                     was_empty = false;
-                    if clean_entry(&entry.path(), rule, ctx, depth + 1, st) {
+                    if clean_entry(
+                        &entry.path(),
+                        rule,
+                        ctx,
+                        min_age,
+                        allow_unlock_readonly,
+                        depth + 1,
+                        st,
+                    ) {
                         removed_any = true;
                     }
                 }
@@ -868,6 +1435,19 @@ fn merge_scan(dst: &mut ScanCat, src: &ScanCat) {
     dst.eligible_bytes += src.eligible_bytes;
     dst.protected_files += src.protected_files;
     dst.protected_bytes += src.protected_bytes;
+    dst.readonly_files += src.readonly_files;
+    dst.readonly_bytes += src.readonly_bytes;
+    dst.errors += src.errors;
+}
+
+fn merge_dev(dst: &mut DevTargetStat, src: &DevTargetStat) {
+    dst.present |= src.present;
+    dst.eligible_files += src.eligible_files;
+    dst.eligible_bytes += src.eligible_bytes;
+    dst.protected_files += src.protected_files;
+    dst.protected_bytes += src.protected_bytes;
+    dst.readonly_files += src.readonly_files;
+    dst.readonly_bytes += src.readonly_bytes;
     dst.errors += src.errors;
 }
 
@@ -882,7 +1462,13 @@ fn merge_clean(dst: &mut CleanCat, src: &CleanCat) {
     dst.errors += src.errors;
 }
 
-fn run_scan_pool(tasks: &[Task], ctx: &Ctx, workers: usize, stats: &Mutex<[ScanCat; 6]>) {
+fn run_scan_pool(
+    tasks: &[Task],
+    ctx: &Ctx,
+    workers: usize,
+    stats: &Mutex<[ScanCat; 6]>,
+    dev_stats: &Mutex<[DevTargetStat; DEV_TARGET_COUNT]>,
+) {
     if tasks.is_empty() {
         return;
     }
@@ -892,17 +1478,36 @@ fn run_scan_pool(tasks: &[Task], ctx: &Ctx, workers: usize, stats: &Mutex<[ScanC
         for _ in 0..thread_count {
             scope.spawn(|| {
                 let mut local: [ScanCat; 6] = empty_array();
+                let mut local_dev: [DevTargetStat; DEV_TARGET_COUNT] =
+                    array::from_fn(|_| DevTargetStat::default());
                 loop {
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     if i >= tasks.len() {
                         break;
                     }
                     let task = &tasks[i];
-                    scan_entry(&task.path, task.rule, ctx, 0, &mut local[task.cat.idx()]);
+                    let mut tmp = ScanCat::default();
+                    scan_entry(&task.path, task.rule, ctx, task.min_age, 0, &mut tmp);
+                    if let Some(target) = task.dev_target {
+                        let d = &mut local_dev[target.idx()];
+                        d.eligible_files += tmp.eligible_files;
+                        d.eligible_bytes += tmp.eligible_bytes;
+                        d.protected_files += tmp.protected_files;
+                        d.protected_bytes += tmp.protected_bytes;
+                        d.readonly_files += tmp.readonly_files;
+                        d.readonly_bytes += tmp.readonly_bytes;
+                        d.errors += tmp.errors;
+                    } else {
+                        merge_scan(&mut local[task.cat.idx()], &tmp);
+                    }
                 }
                 let mut shared = stats.lock().unwrap_or_else(|e| e.into_inner());
                 for i in 0..6 {
                     merge_scan(&mut shared[i], &local[i]);
+                }
+                let mut shared_dev = dev_stats.lock().unwrap_or_else(|e| e.into_inner());
+                for i in 0..DEV_TARGET_COUNT {
+                    merge_dev(&mut shared_dev[i], &local_dev[i]);
                 }
             });
         }
@@ -925,7 +1530,15 @@ fn run_clean_pool(tasks: &[Task], ctx: &Ctx, workers: usize, stats: &Mutex<[Clea
                         break;
                     }
                     let task = &tasks[i];
-                    let _ = clean_entry(&task.path, task.rule, ctx, 0, &mut local[task.cat.idx()]);
+                    let _ = clean_entry(
+                        &task.path,
+                        task.rule,
+                        ctx,
+                        task.min_age,
+                        task.allow_unlock_readonly,
+                        0,
+                        &mut local[task.cat.idx()],
+                    );
                 }
                 let mut shared = stats.lock().unwrap_or_else(|e| e.into_inner());
                 for i in 0..6 {
@@ -936,15 +1549,24 @@ fn run_clean_pool(tasks: &[Task], ctx: &Ctx, workers: usize, stats: &Mutex<[Clea
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn scan_prepared(
     roots: &[RootSpec],
     notes: [Vec<String>; 6],
+    skipped_roots: Vec<SkippedRoot>,
+    dev_present: [bool; DEV_TARGET_COUNT],
+    selected_dev: &[bool; DEV_TARGET_COUNT],
     now: SystemTime,
     age: Duration,
     workers: usize,
 ) -> ScanReport {
     let planned = plan(roots, now, age);
     let stats: Mutex<[ScanCat; 6]> = Mutex::new(empty_array());
+    let dev_init: [DevTargetStat; DEV_TARGET_COUNT] = array::from_fn(|i| DevTargetStat {
+        present: dev_present[i],
+        ..DevTargetStat::default()
+    });
+    let dev_stats: Mutex<[DevTargetStat; DEV_TARGET_COUNT]> = Mutex::new(dev_init);
     {
         let mut shared = stats.lock().unwrap_or_else(|e| e.into_inner());
         for i in 0..6 {
@@ -952,10 +1574,27 @@ fn scan_prepared(
         }
     }
     let ctx = Ctx { now, age };
-    run_scan_pool(&planned.tasks, &ctx, workers, &stats);
+    run_scan_pool(&planned.tasks, &ctx, workers, &stats, &dev_stats);
+    let mut cats = stats.into_inner().unwrap_or_else(|e| e.into_inner());
+    let dev_targets = dev_stats.into_inner().unwrap_or_else(|e| e.into_inner());
+    for target in DEV_TARGETS {
+        if selected_dev[target.idx()] {
+            let d = &dev_targets[target.idx()];
+            let c = &mut cats[Cat::DevCache.idx()];
+            c.eligible_files += d.eligible_files;
+            c.eligible_bytes += d.eligible_bytes;
+            c.protected_files += d.protected_files;
+            c.protected_bytes += d.protected_bytes;
+            c.readonly_files += d.readonly_files;
+            c.readonly_bytes += d.readonly_bytes;
+            c.errors += d.errors;
+        }
+    }
     ScanReport {
-        cats: stats.into_inner().unwrap_or_else(|e| e.into_inner()),
+        cats,
+        dev_targets,
         notes,
+        skipped_roots,
         orphans: Vec::new(),
     }
 }
@@ -1022,15 +1661,17 @@ fn extra_specs(roots: &[ExtraRoot]) -> Vec<RootSpec> {
     roots
         .iter()
         .filter(|root| is_real_dir(&root.path))
-        .map(|root| RootSpec {
-            cat: Cat::Temp,
-            path: root.path.clone(),
-            rule: match root.extension {
-                Some(ext) => Rule::Extension(ext),
-                None => Rule::All,
-            },
-            remove_root_if_empty: false,
-            flatten: root.flatten,
+        .map(|root| {
+            make_root(
+                Cat::Temp,
+                root.path.clone(),
+                match root.extension {
+                    Some(ext) => Rule::Extension(ext),
+                    None => Rule::All,
+                },
+                false,
+                root.flatten,
+            )
         })
         .collect()
 }
@@ -1040,7 +1681,17 @@ pub fn scan_extra(roots: &[ExtraRoot], age_hours: u64, workers: usize) -> ExtraS
     let specs = extra_specs(roots);
     let now = SystemTime::now();
     let age = Duration::from_secs(age_hours.saturating_mul(3600));
-    let report = scan_prepared(&specs, empty_array(), now, age, workers);
+    let no_dev = [false; DEV_TARGET_COUNT];
+    let report = scan_prepared(
+        &specs,
+        empty_array(),
+        Vec::new(),
+        no_dev,
+        &no_dev,
+        now,
+        age,
+        workers,
+    );
     let cat = &report.cats[0];
     ExtraScan {
         files: cat.eligible_files,
@@ -1066,34 +1717,71 @@ pub fn clean_extra(roots: &[ExtraRoot], age_hours: u64, workers: usize) -> Extra
     }
 }
 
-/// Analisi completa, in sola lettura, di tutte le categorie.
-pub fn scan_all(admin: bool, age_hours: u64, workers: usize) -> ScanReport {
-    let prep = collect_prep(admin);
+/// Analisi completa, in sola lettura, di tutte le categorie con opzioni devcache.
+pub fn scan_all_with_opts(
+    admin: bool,
+    age_hours: u64,
+    workers: usize,
+    opts: &CleanOptions,
+) -> ScanReport {
+    let prep = collect_prep(admin, opts);
     let now = SystemTime::now();
     let age = Duration::from_secs(age_hours.saturating_mul(3600));
-    let mut report = scan_prepared(&prep.roots, prep.notes, now, age, workers);
+    let mut report = scan_prepared(
+        &prep.roots,
+        prep.notes,
+        prep.skipped_roots,
+        prep.dev_present,
+        &opts.dev_targets,
+        now,
+        age,
+        workers,
+    );
     report.orphans = win::find_orphan_uninstall_entries();
     report
 }
 
-/// Pulizia delle categorie selezionate. Le categorie non selezionate non
-/// vengono nemmeno raccolte come radici.
+/// Analisi completa, in sola lettura, con le impostazioni predefinite.
+pub fn scan_all(admin: bool, age_hours: u64, workers: usize) -> ScanReport {
+    scan_all_with_opts(admin, age_hours, workers, &CleanOptions::default())
+}
+
+/// Pulizia delle categorie selezionate con opzioni devcache / readonly.
+pub fn clean_cats_with_opts(
+    selected: &[bool; 6],
+    admin: bool,
+    age_hours: u64,
+    workers: usize,
+    opts: &CleanOptions,
+) -> CleanReport {
+    let prep = collect_prep(admin, opts);
+    let roots: Vec<RootSpec> = prep
+        .roots
+        .into_iter()
+        .filter(|root| {
+            if !selected[root.cat.idx()] {
+                return false;
+            }
+            match root.dev_target {
+                Some(target) => opts.dev_targets[target.idx()],
+                None => true,
+            }
+        })
+        .collect();
+    let now = SystemTime::now();
+    let age = Duration::from_secs(age_hours.saturating_mul(3600));
+    let (cats, elapsed_ms) = clean_prepared(&roots, now, age, workers);
+    CleanReport { cats, elapsed_ms }
+}
+
+/// Pulizia delle categorie selezionate con le impostazioni predefinite.
 pub fn clean_cats(
     selected: &[bool; 6],
     admin: bool,
     age_hours: u64,
     workers: usize,
 ) -> CleanReport {
-    let prep = collect_prep(admin);
-    let roots: Vec<RootSpec> = prep
-        .roots
-        .into_iter()
-        .filter(|root| selected[root.cat.idx()])
-        .collect();
-    let now = SystemTime::now();
-    let age = Duration::from_secs(age_hours.saturating_mul(3600));
-    let (cats, elapsed_ms) = clean_prepared(&roots, now, age, workers);
-    CleanReport { cats, elapsed_ms }
+    clean_cats_with_opts(selected, admin, age_hours, workers, &CleanOptions::default())
 }
 
 pub fn selected_totals(cats: &[ScanCat; 6], selected: &[bool; 6]) -> (u64, u64) {
@@ -1167,13 +1855,12 @@ mod tests {
     }
 
     fn spec(cat: Cat, path: &Path, rule: Rule, remove_root: bool, flatten: bool) -> RootSpec {
-        RootSpec {
-            cat,
-            path: path.to_path_buf(),
-            rule,
-            remove_root_if_empty: remove_root,
-            flatten,
-        }
+        make_root(cat, path.to_path_buf(), rule, remove_root, flatten)
+    }
+
+    fn scan_test(roots: &[RootSpec], now: SystemTime, age: Duration, workers: usize) -> ScanReport {
+        let no_dev = [false; DEV_TARGET_COUNT];
+        scan_prepared(roots, empty_array(), Vec::new(), no_dev, &no_dev, now, age, workers)
     }
 
     #[test]
@@ -1185,13 +1872,7 @@ mod tests {
         let roots = vec![spec(Cat::Dumps, &dir, Rule::Extension("dmp"), false, false)];
 
         // File appena creati: protetti con soglia 7 giorni.
-        let recent = scan_prepared(
-            &roots,
-            empty_array(),
-            SystemTime::now(),
-            age_7d(),
-            2,
-        );
+        let recent = scan_test(&roots, SystemTime::now(), age_7d(), 2);
         let cat = &recent.cats[Cat::Dumps.idx()];
         assert_eq!(cat.eligible_files, 0);
         assert_eq!(cat.eligible_bytes, 0);
@@ -1199,7 +1880,7 @@ mod tests {
         assert_eq!(cat.protected_bytes, 500);
 
         // Guardando dal futuro, gli stessi file risultano vecchi; a.txt resta escluso.
-        let old = scan_prepared(&roots, empty_array(), future_now(), age_7d(), 2);
+        let old = scan_test(&roots, future_now(), age_7d(), 2);
         let cat = &old.cats[Cat::Dumps.idx()];
         assert_eq!(cat.eligible_files, 2);
         assert_eq!(cat.eligible_bytes, 500);
@@ -1249,7 +1930,7 @@ mod tests {
             spec(Cat::Updater, &empty_app, Rule::Updater, true, false),
         ];
 
-        let scan = scan_prepared(&roots, empty_array(), future_now(), age_7d(), 2);
+        let scan = scan_test(&roots, future_now(), age_7d(), 2);
         let sc = &scan.cats[Cat::Updater.idx()];
         assert_eq!(sc.eligible_files, 5, "solo gli artefatti autorizzati vanno contati");
         assert_eq!(sc.eligible_bytes, 100 + 5 + 50 + 2 + 30);
@@ -1404,5 +2085,85 @@ mod tests {
         assert!(outside.join("prezioso.txt").exists(), "il bersaglio non va toccato");
         cleanup(&dir);
         cleanup(&outside);
+    }
+
+    #[test]
+    fn devcache_readonly_opt_in_and_playwright_min_age() {
+        let dir = fixture("dev-opts");
+        let ro_file = dir.join("readonly.dat");
+        write_file(&ro_file, 15);
+        let mut perms = fs::metadata(&ro_file).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&ro_file, perms).unwrap();
+
+        // Con allow_unlock_readonly = false: readonly saltato ma segnalato in scan.
+        let mut dev_sel = [false; DEV_TARGET_COUNT];
+        dev_sel[DevTarget::Uv.idx()] = true;
+        let locked_root = vec![RootSpec {
+            cat: Cat::DevCache,
+            path: dir.clone(),
+            rule: Rule::All,
+            remove_root_if_empty: false,
+            flatten: true,
+            dev_target: Some(DevTarget::Uv),
+            min_age: None,
+            allow_unlock_readonly: false,
+        }];
+        let mut present = [false; DEV_TARGET_COUNT];
+        present[DevTarget::Uv.idx()] = true;
+        let scan = scan_prepared(
+            &locked_root,
+            empty_array(),
+            Vec::new(),
+            present,
+            &dev_sel,
+            future_now(),
+            age_7d(),
+            1,
+        );
+        assert_eq!(scan.cats[Cat::DevCache.idx()].readonly_files, 1);
+        assert_eq!(scan.cats[Cat::DevCache.idx()].readonly_bytes, 15);
+
+        let (cats, _) = clean_prepared(&locked_root, future_now(), age_7d(), 1);
+        assert_eq!(cats[Cat::DevCache.idx()].skipped_readonly, 1);
+        assert!(ro_file.exists());
+
+        // Con allow_unlock_readonly = true (solo devcache opt-in): sbloccato ed eliminato.
+        let unlock_root = vec![RootSpec {
+            allow_unlock_readonly: true,
+            ..locked_root[0].clone()
+        }];
+        let (cats, _) = clean_prepared(&unlock_root, future_now(), age_7d(), 1);
+        assert_eq!(cats[Cat::DevCache.idx()].deleted_files, 1);
+        assert!(!ro_file.exists());
+
+        // Min_age 30 giorni protegge anche con soglia globale 7 giorni.
+        let pw_file = dir.join("browser.bin");
+        write_file(&pw_file, 20);
+        let pw_root = vec![RootSpec {
+            cat: Cat::DevCache,
+            path: dir.clone(),
+            rule: Rule::All,
+            remove_root_if_empty: false,
+            flatten: true,
+            dev_target: Some(DevTarget::Playwright),
+            min_age: Some(Duration::from_secs(PLAYWRIGHT_MIN_AGE_HOURS * 3600)),
+            allow_unlock_readonly: false,
+        }];
+        let (cats, _) = clean_prepared(&pw_root, future_now(), age_7d(), 1);
+        assert_eq!(cats[Cat::DevCache.idx()].deleted_files, 0);
+        assert_eq!(cats[Cat::DevCache.idx()].protected_files, 1);
+        assert!(pw_file.exists());
+
+        let later = SystemTime::now() + Duration::from_secs(40 * 86_400);
+        let (cats, _) = clean_prepared(&pw_root, later, age_7d(), 1);
+        assert_eq!(cats[Cat::DevCache.idx()].deleted_files, 1);
+        assert!(!pw_file.exists());
+
+        assert_eq!(DevTarget::parse("cargo"), Some(DevTarget::Cargo));
+        assert_eq!(DevTarget::parse("pnpm-cache"), Some(DevTarget::PnpmCache));
+        assert!(!DevTarget::Cargo.default_selected());
+        assert!(DevTarget::Uv.default_selected());
+        cleanup(&dir);
     }
 }
