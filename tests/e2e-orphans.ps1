@@ -35,6 +35,9 @@ function Set-OldTimes([string]$root, [datetime]$when) {
 function Invoke-Tergo([string[]]$Arguments, [string]$InputText) {
     $previousLocal = $env:LOCALAPPDATA
     $previousRoaming = $env:APPDATA
+    # Windows PowerShell 5.1 con 'Stop' trasforma lo stderr dei comandi nativi
+    # (messaggi di errore attesi, es. nome ambiguo) in eccezioni: qui serve il codice.
+    $ErrorActionPreference = 'Continue'
     try {
         $env:LOCALAPPDATA = $local
         $env:APPDATA = $roaming
@@ -149,6 +152,38 @@ try {
     Assert-Path (Join-Path $roaming 'Notepad++\config.xml') $true 'Notepad++ resta dopo purge'
     if ((Get-QuarantineBatches).Count -ne 0) { throw 'La quarantena non e'' stata rimossa dopo l''eliminazione' }
     Write-Host '  [ok] eliminazione definitiva: quarantena svuotata, file protetti intatti' -ForegroundColor DarkGray
+
+    # 5. Elementi "in forse" (Adobe senza app registrata, 120 giorni): mai automatici.
+    New-SandboxFile $roaming 'Adobe\prefs.dat' 30
+    New-SandboxFile $local 'Adobe\cache.dat' 20
+    $old = (Get-Date).AddDays(-120)
+    foreach ($dir in @((Join-Path $roaming 'Adobe'), (Join-Path $local 'Adobe'))) {
+        Set-OldTimes $dir $old
+        [IO.Directory]::SetCreationTime($dir, $old)
+        [IO.Directory]::SetLastWriteTime($dir, $old)
+    }
+    $ambiguous = Invoke-Tergo @('--quarantine-questionable', 'Adobe', '--yes') $null
+    if ($ambiguous.Code -ne 2 -or $ambiguous.Output -notmatch 'ambiguo') { throw "Nome ambiguo non rifiutato`n$($ambiguous.Output)" }
+    $unknown = Invoke-Tergo @('--quarantine-questionable', 'Roaming\NonEsiste', '--yes') $null
+    if ($unknown.Code -ne 2) { throw "Nome sconosciuto non rifiutato`n$($unknown.Output)" }
+    $qpreview = Invoke-Tergo @('--quarantine-questionable', 'Roaming\Adobe') $null
+    if ($qpreview.Code -ne 2 -or $qpreview.Output -notmatch 'RISCHIO:') { throw "Anteprima in forse inattesa`n$($qpreview.Output)" }
+    Assert-Path (Join-Path $roaming 'Adobe\prefs.dat') $true 'Adobe resta dopo rifiuti/anteprima'
+    Assert-Path (Join-Path $local 'Adobe\cache.dat') $true 'Local Adobe resta dopo rifiuti/anteprima'
+    if ((Get-QuarantineBatches).Count -ne 0) { throw 'Rifiuto/anteprima in forse ha creato una quarantena!' }
+    $qmove = Invoke-Tergo @('--quarantine-questionable', 'roaming/adobe', '--yes') $null
+    if ($qmove.Code -ne 0) { throw "Quarantena in forse da CLI fallita`n$($qmove.Output)" }
+    Assert-Path (Join-Path $roaming 'Adobe') $false 'Roaming Adobe in quarantena (CLI)'
+    Assert-Path (Join-Path $local 'Adobe\cache.dat') $true 'Local Adobe non nominato resta'
+    Write-Host '  [ok] --quarantine-questionable: ambiguo/sconosciuto rifiutati, anteprima, solo il nominato spostato' -ForegroundColor DarkGray
+
+    # 6. Stessa scelta dal menu: L -> F -> SI.
+    $qmenu = Invoke-Tergo @() "l`nf`nSI`n`nq`n"
+    if ($qmenu.Code -ne 0) { throw "Menu L -> F: exit code $($qmenu.Code)`n$($qmenu.Output)" }
+    if ($qmenu.Output -notmatch 'Elementi in forse: decidi tu') { throw "Menu L -> F non mostrato`n$($qmenu.Output)" }
+    Assert-Path (Join-Path $local 'Adobe') $false 'Local Adobe in quarantena (menu L -> F)'
+    Assert-Path (Join-Path $roaming 'Notepad++\config.xml') $true 'Notepad++ resta dopo L -> F'
+    Write-Host '  [ok] menu L -> F: elemento in forse spostato dopo SI' -ForegroundColor DarkGray
 
     Write-Host 'E2E ORPHANS OK: tutti i controlli superati.' -ForegroundColor Green
 }

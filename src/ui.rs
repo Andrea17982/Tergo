@@ -335,7 +335,7 @@ fn print_orphan_listing(
     }
     if !report.questionable.is_empty() {
         println!(
-            "\n {} ({} elementi — non spostati automaticamente; decidi con F / --full):",
+            "\n {} ({} elementi — mai spostati automaticamente; decidi con L -> F, --quarantine-questionable o --full):",
             c("1;33", "In forse"),
             report.questionable.len()
         );
@@ -389,7 +389,7 @@ fn print_appdata_status(report: &OrphanReport, age_hours: u64) {
     if !report.questionable.is_empty() {
         let q_bytes: u64 = report.questionable.iter().map(|item| item.candidate.bytes).sum();
         println!(
-            "  In forse: {} elementi · {} — in F (pulizia completa) ti chiedo SI/no con il motivo",
+            "  In forse: {} elementi · {} — scegli SI/no con L -> F (o in F, pulizia completa)",
             fmt_int(report.questionable.len() as u64),
             human(q_bytes)
         );
@@ -1004,6 +1004,120 @@ pub fn run_cli_quarantine_orphans_with_opts(
     );
     io::stdout().flush().ok();
     let result = orphans::quarantine_items(&report.candidates);
+    print_quarantine_move_result(&result);
+    print_quarantine_brief();
+    if result.moved.is_empty() {
+        1
+    } else {
+        0
+    }
+}
+
+/// Anteprima o esecuzione (con `--yes`) dello spostamento in quarantena degli
+/// elementi "in forse" indicati per nome. Nessun elemento e' mai scelto in
+/// automatico: ogni voce va nominata (es. `Local\AzureFunctionsTools`) e un nome
+/// sconosciuto o ambiguo blocca l'intera operazione (fail-closed).
+pub fn run_cli_quarantine_questionable(
+    profile: &Profile,
+    age_hours: u64,
+    orphan_opts: &OrphanScanOptions,
+    names: &[String],
+    confirmed: bool,
+) -> i32 {
+    COLORS.store(win::enable_virtual_terminal(), Ordering::Relaxed);
+    let report = orphans::scan_orphans_with_opts(age_hours, profile.workers, orphan_opts);
+    print_header(profile, age_hours);
+    println!(
+        "\n {}",
+        c("1;36", "Elementi 'in forse' — quarantena reversibile su scelta esplicita")
+    );
+    if report.questionable.is_empty() {
+        println!(
+            "\n {}",
+            c("1;32", "Nessun elemento 'in forse' con i criteri attuali.")
+        );
+        return 1;
+    }
+    let print_available = || {
+        println!("\n Elementi 'in forse' disponibili:");
+        for item in &report.questionable {
+            println!(
+                "  - {:<44} {:>11}  {:>5} g",
+                item.candidate.display_path(),
+                human(item.candidate.bytes),
+                item.candidate.idle_days
+            );
+        }
+    };
+    let mut chosen: Vec<&orphans::QuestionableItem> = Vec::new();
+    for raw in names {
+        let wanted = raw.trim().replace('/', "\\").to_lowercase();
+        let matches: Vec<&orphans::QuestionableItem> = report
+            .questionable
+            .iter()
+            .filter(|item| {
+                let cand = &item.candidate;
+                cand.display_path().to_lowercase() == wanted
+                    || cand.name.to_lowercase() == wanted
+                    || cand.path.to_string_lossy().to_lowercase() == wanted
+            })
+            .collect();
+        match matches.len() {
+            0 => {
+                eprintln!(
+                    "\n Errore: '{raw}' non e' tra gli elementi 'in forse' attuali: nessuno spostato."
+                );
+                print_available();
+                return 2;
+            }
+            1 => {
+                if !chosen.iter().any(|c| c.candidate.path == matches[0].candidate.path) {
+                    chosen.push(matches[0]);
+                }
+            }
+            _ => {
+                eprintln!(
+                    "\n Errore: '{raw}' e' ambiguo ({} elementi): usa il percorso completo, es. Local\\{raw} o Roaming\\{raw}. Nessuno spostato.",
+                    matches.len()
+                );
+                print_available();
+                return 2;
+            }
+        }
+    }
+    if chosen.is_empty() {
+        eprintln!("\n Errore: nessun elemento indicato.");
+        print_available();
+        return 2;
+    }
+    println!();
+    for item in &chosen {
+        let cand = &item.candidate;
+        println!(
+            "  - {:<44} {:>11}  {:>5} g",
+            cand.display_path(),
+            human(cand.bytes),
+            cand.idle_days
+        );
+        println!("    {}", c("33", &format!("RISCHIO: {}", item.reason)));
+    }
+    if !confirmed {
+        println!(
+            "\n {}",
+            c(
+                "1;33",
+                "Anteprima: nessun elemento spostato. Aggiungi --yes per spostarli in quarantena (reversibile con K)."
+            )
+        );
+        return 2;
+    }
+    let candidates: Vec<OrphanCandidate> = chosen.iter().map(|item| item.candidate.clone()).collect();
+    println!(
+        "\n Spostamento in quarantena di {} elementi scelti...",
+        candidates.len()
+    );
+    io::stdout().flush().ok();
+    let result = orphans::quarantine_items(&candidates);
     print_quarantine_move_result(&result);
     print_quarantine_brief();
     if result.moved.is_empty() {
@@ -1751,7 +1865,7 @@ fn review_orphans(
             " {}",
             c(
                 "1",
-                "          D vedi escluse (perche') · H quarantena shim orfani · B torna al menu"
+                "          D vedi escluse (perche') · F elementi in forse (SI/no) · H quarantena shim orfani · B torna al menu"
             )
         );
 
@@ -1794,6 +1908,50 @@ fn review_orphans(
                     );
                 }
                 let _ = read_line("\n Premi Invio per tornare alla revisione...");
+            }
+            "f" => {
+                if report.questionable.is_empty() {
+                    message = "Nessun elemento 'in forse' con i criteri attuali.".to_string();
+                    continue;
+                }
+                println!(
+                    "\n {} ({} elementi)",
+                    c("1;33", "Elementi in forse: decidi tu"),
+                    report.questionable.len()
+                );
+                println!(
+                    " {}",
+                    c(
+                        "2",
+                        " Per ognuno: dimensione e motivo del rischio; SI lo sposta in QUARANTENA (reversibile con K)."
+                    )
+                );
+                let mut ask = ask_confirmation;
+                let (chosen, _declined, eof) =
+                    choose_questionable_interactive(&report.questionable, &mut ask);
+                if chosen.is_empty() {
+                    if eof {
+                        return (None, false);
+                    }
+                    message = "Nessun elemento 'in forse' spostato.".to_string();
+                    continue;
+                }
+                println!(
+                    "\n Spostamento in quarantena di {} elementi scelti...",
+                    chosen.len()
+                );
+                io::stdout().flush().ok();
+                let result = orphans::quarantine_items(&chosen);
+                print_quarantine_move_result(&result);
+                print_quarantine_brief();
+                let _ = read_line("\n Premi Invio per tornare al menu...");
+                return (
+                    Some(format!(
+                        "In forse: {} spostati in quarantena.",
+                        result.moved.len()
+                    )),
+                    !result.moved.is_empty(),
+                );
             }
             "h" => {
                 if report.orphan_shims.is_empty() {
@@ -2796,6 +2954,65 @@ fn ask_confirmation(prompt: &str) -> Option<bool> {
     Some(normalized == "si" || normalized == "sì")
 }
 
+/// Chiede SI/no per ogni elemento "in forse" mostrando dimensione e rischio.
+/// Restituisce gli elementi scelti, quanti sono stati rifiutati e se l'input e' finito.
+fn choose_questionable_interactive(
+    items: &[orphans::QuestionableItem],
+    ask: &mut dyn FnMut(&str) -> Option<bool>,
+) -> (Vec<OrphanCandidate>, u32, bool) {
+    let mut chosen = Vec::new();
+    let mut declined = 0u32;
+    for (idx, item) in items.iter().enumerate() {
+        let candidate = &item.candidate;
+        println!(
+            "\n [{}/{}] {}",
+            idx + 1,
+            items.len(),
+            c("1", &candidate.display_path())
+        );
+        println!(
+            "   Dimensione: {} · {} file · inattivo da {} giorni",
+            human(candidate.bytes),
+            fmt_int(candidate.files),
+            candidate.idle_days
+        );
+        println!("   {}", c("33", &format!("RISCHIO: {}", item.reason)));
+        let prompt = format!(
+            "   Spostare '{}' in quarantena? Scrivi SI per spostarlo, altro per lasciarlo: ",
+            candidate.display_path()
+        );
+        match ask(&prompt) {
+            Some(true) => chosen.push(candidate.clone()),
+            Some(false) => declined += 1,
+            None => return (chosen, declined, true),
+        }
+    }
+    (chosen, declined, false)
+}
+
+/// Parametri per rilanciare `--full` come amministratore mantenendo soglia,
+/// sottovoci extra di devcache e soglia "in forse" scelte dall'utente.
+pub fn full_elevated_params(
+    age_hours: u64,
+    clean_opts: &CleanOptions,
+    orphan_opts: &OrphanScanOptions,
+) -> String {
+    let mut params = format!("--elevated --full --age-hours {age_hours}");
+    let extras: Vec<&str> = DEV_TARGETS
+        .iter()
+        .filter(|t| clean_opts.dev_targets[t.idx()] && !t.default_selected())
+        .map(|t| t.key())
+        .collect();
+    if !extras.is_empty() {
+        params.push_str(" --dev-extra ");
+        params.push_str(&extras.join(","));
+    }
+    if orphan_opts.include_recent_questionable {
+        params.push_str(" --recent-questionable");
+    }
+    params
+}
+
 /// Pulizia completa guidata: usata dal menu (tasto F) e da `--full`.
 /// Per ogni voce rischiosa o in forse chiede conferma esplicita.
 fn full_cleanup_wizard(
@@ -2834,16 +3051,38 @@ fn full_cleanup_wizard(
             " {}",
             c(
                 "33",
-                " Senza admin: cleanmgr, DISM, Delivery Optimization, dump sistema e Prefetch saranno saltati."
+                " Senza admin: DISM, Delivery Optimization, dump sistema, Prefetch e le voci di sistema di cleanmgr saranno saltati."
             )
         );
         println!(
             " {}",
             c(
                 "2",
-                " Per includerli: esci, avvia tergo.exe come amministratore (o --elevate) e premi F."
+                " Puoi riavviare subito Tergo come amministratore (UAC): la pulizia completa riparte nella nuova finestra con le stesse opzioni."
             )
         );
+        if ask_confirmation(" Riavviare come amministratore? Scrivi SI per il prompt UAC, altro per continuare senza: ")
+            == Some(true)
+        {
+            let params = full_elevated_params(age_hours, clean_opts, orphan_opts);
+            match win::relaunch_elevated_with(&params) {
+                Ok(()) => {
+                    let text = "Pulizia completa riavviata come amministratore in una nuova finestra.".to_string();
+                    println!("\n {}", c("1;32", &text));
+                    if interactive {
+                        let _ = read_line("\n Premi Invio per tornare al menu...");
+                    }
+                    return Some(text);
+                }
+                Err(code) => println!(
+                    " {}",
+                    c(
+                        "31",
+                        &format!(" Elevazione non riuscita o annullata (codice {code}): continuo senza amministratore.")
+                    )
+                ),
+            }
+        }
     }
     println!();
     println!(
@@ -3231,11 +3470,37 @@ fn full_cleanup_wizard(
             println!(" Delivery Optimization saltato.");
         }
     } else {
+        // Senza admin cleanmgr resta utilizzabile: pulisce le voci dell'utente e
+        // il suo pulsante "Pulisci file di sistema" chiede UAC da solo.
+        println!(
+            "\n Pulizia disco di Windows (cleanmgr) senza amministratore: voci dell'utente (file temporanei, anteprime, report errori, ...)."
+        );
         println!(
             " {}",
             c(
                 "2",
-                " Pulizia disco Windows, DISM e Delivery Optimization saltati: richiedono amministratore."
+                " Per Windows Update Cleanup, driver e Windows.old usa il pulsante 'Pulisci file di sistema' nella finestra (chiede UAC)."
+            )
+        );
+        if ask(" Aprire Pulizia disco di Windows? Scrivi SI per confermare: ") == Some(true) {
+            println!("\n Avvio cleanmgr /d...");
+            io::stdout().flush().ok();
+            match diskcleanup::launch_cleanmgr() {
+                Ok(code) => {
+                    println!(" Pulizia disco di Windows terminata (codice {code}).");
+                    executed += 1;
+                }
+                Err(err) => println!(" {}", c("31", &format!(" {err}"))),
+            }
+        } else {
+            skipped += 1;
+            println!(" Pulizia disco di Windows saltata.");
+        }
+        println!(
+            " {}",
+            c(
+                "2",
+                " DISM e Delivery Optimization saltati: richiedono amministratore (rilancia con --full --elevate)."
             )
         );
     }
@@ -3352,7 +3617,6 @@ fn full_cleanup_wizard(
     // ------------------------------------------------------------------
     // Fase 6: elementi in forse, uno per uno
     // ------------------------------------------------------------------
-    let mut chosen_questionable: Vec<orphans::OrphanCandidate> = Vec::new();
     if !orphan_report.questionable.is_empty() {
         println!(
             "\n {} ({} elementi)",
@@ -3366,31 +3630,9 @@ fn full_cleanup_wizard(
                 " Per ognuno: dimensione, motivo del rischio; se rispondi SI viene spostato in QUARANTENA (reversibile con K)."
             )
         );
-        for (idx, item) in orphan_report.questionable.iter().enumerate() {
-            let candidate = &item.candidate;
-            println!(
-                "\n [{}/{}] {}",
-                idx + 1,
-                orphan_report.questionable.len(),
-                c("1", &candidate.display_path())
-            );
-            println!(
-                "   Dimensione: {} · {} file · inattivo da {} giorni",
-                human(candidate.bytes),
-                fmt_int(candidate.files),
-                candidate.idle_days
-            );
-            println!("   {}", c("33", &format!("RISCHIO: {}", item.reason)));
-            let prompt = format!(
-                "   Spostare '{}' in quarantena? Scrivi SI per spostarlo, altro per lasciarlo: ",
-                candidate.display_path()
-            );
-            match ask(&prompt) {
-                Some(true) => chosen_questionable.push(candidate.clone()),
-                Some(false) => skipped += 1,
-                None => {}
-            }
-        }
+        let (chosen_questionable, declined, _eof) =
+            choose_questionable_interactive(&orphan_report.questionable, &mut ask);
+        skipped += declined;
         if !chosen_questionable.is_empty() {
             println!(
                 "\n Spostamento in quarantena di {} elementi scelti...",
@@ -3458,7 +3700,16 @@ fn read_line(prompt: &str) -> Option<String> {
     let mut line = String::new();
     match io::stdin().read_line(&mut line) {
         Ok(0) | Err(_) => None,
-        Ok(_) => Some(line),
+        Ok(_) => Some(strip_bom(line)),
+    }
+}
+
+/// Windows PowerShell puo' anteporre un BOM UTF-8 all'input in pipe
+/// (`"l" | tergo`): senza rimuoverlo il primo comando non verrebbe riconosciuto.
+fn strip_bom(line: String) -> String {
+    match line.strip_prefix('\u{feff}') {
+        Some(rest) => rest.to_string(),
+        None => line,
     }
 }
 
@@ -3737,7 +3988,10 @@ pub fn run_interactive(profile: &Profile) -> i32 {
             }
             "l" => {
                 let residues = app_residues.as_ref().expect("residui appena calcolati");
-                if residues.candidates.is_empty() && residues.orphan_shims.is_empty() {
+                if residues.candidates.is_empty()
+                    && residues.orphan_shims.is_empty()
+                    && residues.questionable.is_empty()
+                {
                     message =
                         "Nessun residuo app affidabile con i criteri attuali (inattivi da almeno 30 giorni)."
                             .to_string();
@@ -3897,4 +4151,16 @@ pub fn run_interactive(profile: &Profile) -> i32 {
         }
     }
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::strip_bom;
+
+    #[test]
+    fn strip_bom_removes_only_leading_utf8_bom() {
+        assert_eq!(strip_bom("\u{feff}l\r\n".to_string()), "l\r\n");
+        assert_eq!(strip_bom("l\n".to_string()), "l\n");
+        assert_eq!(strip_bom("a\u{feff}\n".to_string()), "a\u{feff}\n");
+    }
 }

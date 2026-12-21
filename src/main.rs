@@ -27,6 +27,9 @@ USO
   tergo --quarantine-orphans         anteprima dei residui AppData (nessuna modifica)
   tergo --quarantine-orphans --yes   sposta i residui AppData in quarantena (recuperabile)
   tergo --quarantine-shims           anteprima degli shim .cmd/.bat orfani
+  tergo --quarantine-questionable LISTA [--yes]
+                                     anteprima (o spostamento con --yes) in quarantena dei soli
+                                         elementi "in forse" nominati (es. Local\AzureFunctionsTools)
   tergo --quarantine-shims --yes     sposta gli shim orfani in quarantena (recuperabile)
   tergo --sessions                   anteprima delle sessioni AI concluse (sola lettura)
   tergo --sessions --yes             pulisci le sessioni AI concluse: Claude Code/Codex in
@@ -46,13 +49,19 @@ OPZIONI
   --include-readonly     solo con --clean e devcache; sblocca ed elimina i file readonly in devcache
   --recent-questionable  mostra le voci "in forse" da 30 giorni invece di 90 (mai automatiche)
   --explain              con --scan o da solo; elenca cartelle protette/escluse e motivo esatto
-  --yes                  con --clean, --quarantine-orphans, --quarantine-shims o --sessions
+  --yes                  con --clean, --quarantine-orphans, --quarantine-shims,
+                         --quarantine-questionable o --sessions
   --quarantine-orphans   solo residui AppData: senza --yes mostra l'anteprima (codice 2)
   --quarantine-shims     solo shim .cmd/.bat orfani: senza --yes mostra l'anteprima (codice 2)
   --sessions             solo sessioni AI concluse (Claude Code, Codex, OpenCode, Lumen, Antigravity,
                          Copilot): senza --yes mostra l'anteprima (codice 2).
+  --quarantine-questionable LISTA
+                         solo gli elementi "in forse" nominati (separati da virgola, nome o
+                         Local\Nome / Roaming\Nome): mai tutti in automatico; un nome sconosciuto
+                         o ambiguo annulla tutto. Senza --yes mostra l'anteprima (codice 2)
   --full                 pulizia completa guidata: chiede conferma per cache sviluppatore, Cestino,
-                         cleanmgr, DISM, Delivery Optimization, Docker e per ogni voce in forse
+                         cleanmgr, DISM, Delivery Optimization, Docker e per ogni voce in forse;
+                         senza admin propone subito il riavvio UAC e apre comunque cleanmgr
   --elevate              richiede UAC e riapre il menu (o --full) come amministratore
   -h, --help             mostra questo aiuto
   -V, --version          mostra la versione
@@ -79,7 +88,8 @@ MENU INTERATTIVO (altri tasti)
   X  diagnostica: perche' file/cartelle risultano protetti o esclusi
   F  pulizia completa guidata: automatica, strumenti Microsoft, Docker e domande
      SI/no per ogni elemento in forse
-  L  residui app in AppData (prove incrociate, shim orfani, quarantena reversibile)
+  L  residui app in AppData (prove incrociate, F elementi in forse SI/no, H shim orfani,
+     quarantena reversibile)
   A  sessioni AI concluse: elenco per CLI, esclude attive/recenti/progetti modificati;
      file in quarantena reversibile, OpenCode via API ufficiale, Lumen dal DB a app chiusa
   K  quarantena: ripristina o elimina definitivamente
@@ -218,6 +228,7 @@ fn run() -> i32 {
     let mut clean = false;
     let mut quarantine_orphans = false;
     let mut quarantine_shims = false;
+    let mut quarantine_questionable: Option<Vec<String>> = None;
     let mut sessions = false;
     let mut full = false;
     let mut all = false;
@@ -304,6 +315,27 @@ fn run() -> i32 {
                     return usage_error(&e);
                 }
                 quarantine_shims = true;
+            }
+            "--quarantine-questionable" => {
+                let value = match inline {
+                    Some(v) => v,
+                    None => {
+                        i += 1;
+                        if i >= raw.len() {
+                            return usage_error("--quarantine-questionable richiede un elenco di elementi 'in forse'");
+                        }
+                        raw[i].clone()
+                    }
+                };
+                let names: Vec<String> = value
+                    .split(',')
+                    .map(|p| p.trim().to_string())
+                    .filter(|p| !p.is_empty())
+                    .collect();
+                if names.is_empty() {
+                    return usage_error("--quarantine-questionable richiede almeno un elemento");
+                }
+                quarantine_questionable = Some(names);
             }
             "--sessions" => {
                 if let Err(e) = reject_inline("--sessions") {
@@ -428,17 +460,17 @@ fn run() -> i32 {
         return usage_error("--include-readonly si usa solo con --clean");
     }
     if open_storage_sense
-        && (scan || clean || full || quarantine_orphans || quarantine_shims || sessions || explain || windows_status || cleanmgr_mode.is_some())
+        && (scan || clean || full || quarantine_orphans || quarantine_shims || quarantine_questionable.is_some() || sessions || explain || windows_status || cleanmgr_mode.is_some())
     {
         return usage_error("--storage-sense non si combina con altri comandi");
     }
     if cleanmgr_mode.is_some()
-        && (scan || clean || full || quarantine_orphans || quarantine_shims || sessions || explain || windows_status)
+        && (scan || clean || full || quarantine_orphans || quarantine_shims || quarantine_questionable.is_some() || sessions || explain || windows_status)
     {
         return usage_error("--cleanmgr non si combina con altri comandi");
     }
     if windows_status
-        && (scan || clean || full || quarantine_orphans || quarantine_shims || sessions || explain)
+        && (scan || clean || full || quarantine_orphans || quarantine_shims || quarantine_questionable.is_some() || sessions || explain)
     {
         return usage_error("--windows non si combina con altri comandi");
     }
@@ -451,6 +483,17 @@ fn run() -> i32 {
         }
         if elevate {
             return usage_error("--quarantine-orphans non richiede elevazione e non si combina con --elevate");
+        }
+    }
+    if quarantine_questionable.is_some() {
+        if scan || clean || sessions || full || explain || quarantine_orphans || quarantine_shims {
+            return usage_error("--quarantine-questionable non si combina con altri comandi");
+        }
+        if all || only.is_some() || dev_all || dev_extra.is_some() {
+            return usage_error("--quarantine-questionable non si combina con --all, --only, --dev-extra o --dev-all");
+        }
+        if elevate {
+            return usage_error("--quarantine-questionable non richiede elevazione e non si combina con --elevate");
         }
     }
     if quarantine_shims {
@@ -484,16 +527,22 @@ fn run() -> i32 {
     if only.is_some() && !clean {
         return usage_error("--only si usa solo con --clean");
     }
-    if yes && !clean && !quarantine_orphans && !quarantine_shims && !sessions {
+    if yes
+        && !clean
+        && !quarantine_orphans
+        && !quarantine_shims
+        && quarantine_questionable.is_none()
+        && !sessions
+    {
         return usage_error(
-            "--yes si usa solo con --clean, --quarantine-orphans, --quarantine-shims o --sessions",
+            "--yes si usa solo con --clean, --quarantine-orphans, --quarantine-shims, --quarantine-questionable o --sessions",
         );
     }
     if all && only.is_some() {
         return usage_error("--all e --only sono alternativi");
     }
     if full {
-        if scan || clean || quarantine_orphans || quarantine_shims || sessions || explain {
+        if scan || clean || quarantine_orphans || quarantine_shims || quarantine_questionable.is_some() || sessions || explain {
             return usage_error("--full non si combina con --scan, --clean, --quarantine-orphans, --quarantine-shims, --sessions o --explain");
         }
         if all || only.is_some() || yes {
@@ -545,7 +594,7 @@ fn run() -> i32 {
 
     if elevate && !win::is_user_admin() {
         let result = if full {
-            win::relaunch_elevated_with("--elevated --full")
+            win::relaunch_elevated_with(&ui::full_elevated_params(age_hours, &clean_opts, &orphan_opts))
         } else {
             win::relaunch_elevated()
         };
@@ -592,6 +641,10 @@ fn run() -> i32 {
             &orphan_opts,
             yes,
         );
+    }
+
+    if let Some(ref names) = quarantine_questionable {
+        return ui::run_cli_quarantine_questionable(&profile, age_hours, &orphan_opts, names, yes);
     }
 
     if quarantine_shims {

@@ -47,12 +47,13 @@ cargo build --release
 .\target\release\tergo.exe --clean --yes --only devcache --dev-extra cargo,playwright --include-readonly
 .\target\release\tergo.exe --quarantine-orphans         # anteprima residui AppData
 .\target\release\tergo.exe --quarantine-shims           # anteprima shim .cmd/.bat orfani
+.\target\release\tergo.exe --quarantine-questionable "Local\AzureFunctionsTools" --yes  # solo le voci "in forse" nominate
 .\target\release\tergo.exe --sessions                   # anteprima sessioni AI concluse
-.\target\release\tergo.exe --full                       # flusso guidato con conferme SI/no
+.\target\release\tergo.exe --full                       # flusso guidato con conferme SI/no (senza admin propone subito UAC)
 .\target\release\tergo.exe --elevate --full             # stesso flusso con UAC
 ```
 
-Opzioni principali: `--all` (solo con `--clean`), `--only LISTA`, `--dev-extra LISTA` / `--dev-all` (sottovoci extra `devcache`), `--include-readonly` (solo in `devcache`), `--recent-questionable` (voci "in forse" da 30 giorni anziché 90), `--age-hours N` (24–43800, default 168), `--explain`, `--windows`, `--cleanmgr gui|sageset[:N]|sagerun[:N]|autoclean`, `--storage-sense`, `--yes`, `--help`, `--version`. I comandi in anteprima escono con codice `2` senza modificare nulla; con `--yes` escono con `0` (tutto riuscito) o `1` (errori o voci saltate al ricontrollo).
+Opzioni principali: `--all` (solo con `--clean`), `--only LISTA`, `--dev-extra LISTA` / `--dev-all` (sottovoci extra `devcache`), `--include-readonly` (solo in `devcache`), `--recent-questionable` (voci "in forse" da 30 giorni anziché 90), `--quarantine-questionable LISTA` (solo le voci "in forse" nominate; nome sconosciuto o ambiguo = nessuno spostamento), `--age-hours N` (24–43800, default 168), `--explain`, `--windows`, `--cleanmgr gui|sageset[:N]|sagerun[:N]|autoclean`, `--storage-sense`, `--yes`, `--help`, `--version`. I comandi in anteprima escono con codice `2` senza modificare nulla; con `--yes` escono con `0` (tutto riuscito) o `1` (errori o voci saltate al ricontrollo).
 
 ### UI nativa GPU (opzionale)
 
@@ -83,7 +84,7 @@ Copre tutte le 5 schede con parità rispetto alla console: categorie con soglia 
 
 Invece di indovinare dal nome, incrocia più prove: registro di disinstallazione (32/64 bit), `Program Files` e `Programs`, Menu Start, pacchetti Appx/WinGet, eseguibili in `PATH` e directory CLI comuni, processi in esecuzione, app installate dentro `AppData`, cartelle progetto nelle radici dei drive fissi e `product-info.json` per **Android Studio** e **IDE JetBrains**. Un comando nel `PATH` interno alla stessa cartella candidata viene ignorato, così come gli shim `.cmd/.bat` che puntano a file mancanti su unità montate (spostabili in quarantena separatamente da `L → H`, `--quarantine-shims` o GUI).
 
-Tutto ciò che supera i controlli e ha almeno 30 giorni di inattività viene spostato in quarantena con `manifest.tsv`; i casi ambigui (produttori noti o nomi generici) finiscono tra gli "in forse" (90 giorni di default, oppure 30 con `--recent-questionable` o toggle GUI) e vengono decisi solo su scelta esplicita in `--full` o nella GUI. Per sapere *esattamente* perché ogni cartella è stata esclusa usa `--explain`, `X` nel menu, `D` dentro `L` o la sezione **Cartelle protette / escluse** nella GUI. Per esclusioni personalizzate locali (senza toccare il sorgente) è possibile creare `%LOCALAPPDATA%\Tergo\esclusioni.txt` con un nome cartella per riga (`#` per commenti, case-insensitive).
+Tutto ciò che supera i controlli e ha almeno 30 giorni di inattività viene spostato in quarantena con `manifest.tsv`; i casi ambigui (produttori noti o nomi generici) finiscono tra gli "in forse" (90 giorni di default, oppure 30 con `--recent-questionable` o toggle GUI) e vengono decisi solo su scelta esplicita: SI/no per ognuno in `L → F` o nella Fase 6 di `--full`, per nome con `--quarantine-questionable`, oppure con le caselle nella GUI. Per sapere *esattamente* perché ogni cartella è stata esclusa usa `--explain`, `X` nel menu, `D` dentro `L` o la sezione **Cartelle protette / escluse** nella GUI. Per esclusioni personalizzate locali (senza toccare il sorgente) è possibile creare `%LOCALAPPDATA%\Tergo\esclusioni.txt` con un nome cartella per riga (`#` per commenti, case-insensitive).
 
 ### Sessioni AI concluse (`A`, `--sessions`)
 
@@ -137,7 +138,7 @@ tests/
 ## Test e portabilità
 
 ```powershell
-cargo test                                         # 28 unit test
+cargo test                                         # 29 unit test
 cargo clippy --all-targets -- -D warnings
 cargo clippy --features gui --bin tergo-gui -- -D warnings
 pwsh -NoProfile -File .\tests\e2e.ps1
