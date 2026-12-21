@@ -23,9 +23,9 @@ const images = sizes.map((size, index) => {
 fs.writeFileSync('assets/tergo.ico', Buffer.concat([header, ...images]));
 
 // GitHub richiede un banner autonomo, quindi incorpora il disegno nel file SVG.
-const hero = fs.readFileSync('assets/hero.svg', 'utf8');
-const body = svg.toString().split('</title>')[1].split('</svg>')[0].trimEnd();
-const group = '<g transform="translate(40 46) scale(0.0625)">' +
+const hero = fs.readFileSync('assets/hero.svg', 'utf8').replaceAll('\r\n', '\n');
+const body = svg.toString().replaceAll('\r\n', '\n').split('</title>')[1].split('</svg>')[0].trimEnd();
+const group = '<g transform="translate(45 38) scale(.15625)">' +
     body.replace(/\n  /g, '\n    ') + '\n  </g>';
 const marker = /<!-- Icona Spazio -->\s*<g [\s\S]*?<\/g>/;
 if (!marker.test(hero)) throw Error('Sezione Icona Spazio assente nel banner');

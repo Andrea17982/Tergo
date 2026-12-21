@@ -28,6 +28,10 @@ Questo file raccoglie lo stato tecnico del repository per consentire a una nuova
 - `build.rs` incorpora l'ICO nei due binari tramite `rc.exe` del Windows SDK e usa lo stesso `win::command` dell'app, estratto in `src/win/command.rs`. La GUI usa il buffer RGBA per finestra e barra laterale. Nessuna dipendenza runtime aggiunta.
 - Verificati i due profili di build, l'estrazione delle icone dai file EXE, la cattura GUI in sola lettura, 29 test unitari e Clippy per console e GUI. Nessuna nuova release pubblicata.
 
+## Documentazione
+
+Il README raccoglie i primi comandi. `GUIDA.md` contiene le opzioni, le regole di sicurezza, lo schema e i test. Il banner animato riprende Spazio e rispetta `prefers-reduced-motion`. Verificati rendering a 375 e 880 px e collegamenti locali.
+
 ## Test e toolchain
 
 - Toolchain verificata: `rustc 1.100.1` / `cargo 1.100.1` (`stable-x86_64-pc-windows-msvc`). `rust-glass 0.4` (GUI) richiede `rustc >= 1.90`.
