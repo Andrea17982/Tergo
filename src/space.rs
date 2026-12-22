@@ -46,15 +46,28 @@ fn env_dir(name: &str) -> Option<PathBuf> {
     env::var_os(name).map(PathBuf::from).filter(|p| p.is_absolute())
 }
 
+/// Cartella vera e gia' presente sul disco: l'unica che si puo' enumerare senza
+/// seguire un reindirizzamento o far scaricare qualcosa dal cloud.
+fn is_local_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.is_dir() && has_local_attributes(m.file_attributes()))
+}
+
+fn has_local_attributes(attributes: u32) -> bool {
+    attributes & (win::FILE_ATTRIBUTE_REPARSE_POINT | CLOUD_ONLY) == 0
+}
+
 /// Dimensione di un albero tramite i soli metadati dell'elenco cartelle.
 fn measure(root: &Path) -> (u64, u64) {
     let (mut bytes, mut files) = (0u64, 0u64);
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
+        if !is_local_dir(&dir) {
+            continue;
+        }
         let Ok(rd) = fs::read_dir(&dir) else { continue };
         for entry in rd.flatten() {
             let Ok(meta) = entry.metadata() else { continue };
-            if win::is_reparse(&meta) || meta.file_attributes() & CLOUD_ONLY != 0 {
+            if !has_local_attributes(meta.file_attributes()) {
                 continue;
             }
             if meta.is_dir() {
@@ -134,10 +147,13 @@ fn scan_areas(
 ) -> Vec<SpaceItem> {
     let mut dirs = Vec::new();
     for (area, base, label) in areas {
+        if !is_local_dir(base) {
+            continue;
+        }
         let Ok(rd) = fs::read_dir(base) else { continue };
         for entry in rd.flatten() {
             let Ok(meta) = entry.metadata() else { continue };
-            if !meta.is_dir() || win::is_reparse(&meta) {
+            if !meta.is_dir() || !has_local_attributes(meta.file_attributes()) {
                 continue;
             }
             let path = entry.path();
@@ -205,6 +221,25 @@ mod tests {
         assert!(items[0].reason.contains("personali"));
         assert_eq!(scan_areas(&areas, &managed, 2, 1, 0).len(), 1);
         assert!(root.join("Documents").join("a").join("x.bin").exists());
+
+        // Radice e primo livello reindirizzati: mai attraversati.
+        let link = root.join("AppData").join("Finta");
+        let out = win::command("cmd").args(["/C", "mklink", "/J"]).arg(&link).arg(&local).output().unwrap();
+        assert!(out.status.success());
+        assert!(scan_areas(&[(Area::AppData, link.clone(), "Local")], &[], 1, 10, 0).is_empty());
+        assert_eq!(measure(&link), (0, 0));
+        let labels = scan_areas(&[(Area::AppData, root.join("AppData"), "X")], &[], 1, 10, 0);
+        assert_eq!(labels.len(), 1, "solo la cartella vera");
+        fs::remove_dir(&link).unwrap();
+        // Cartelle solo cloud: ognuno dei tre attributi basta a escluderle.
+        for cloud in [FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_OPEN, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS] {
+            assert!(!has_local_attributes(win::FILE_ATTRIBUTE_DIRECTORY | cloud));
+        }
+        // Verifica su disco con l'unico attributo impostabile a mano.
+        let temp = local.join("Temp");
+        assert!(win::command("attrib").arg("+O").arg(&temp).status().unwrap().success());
+        assert!(!is_local_dir(&temp));
+        assert_eq!(measure(&temp), (0, 0));
         assert!(!is_within(Path::new(r"C:\a\Temporanei"), Path::new(r"C:\a\Temp")));
         let _ = fs::remove_dir_all(&root);
     }

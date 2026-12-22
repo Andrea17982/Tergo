@@ -61,7 +61,7 @@ La GUI usa [rust-glass](https://github.com/MasterKPG/rust-glass) 0.4 e segue il 
 - **Windows**: Sensore memoria e Archiviazione, Pulizia disco (`cleanmgr /d`, `/sageset:1`, `/sagerun:1`, `/autoclean`), shader cache GPU, dump sistema, Delivery Optimization, DISM, Docker, Cestino.
 - **Sessioni AI**, **Residui AppData** (con "in forse", shim orfani e cartelle protette) e **Quarantena** (ripristino o eliminazione selettiva). Dopo 30 giorni Tergo propone di eliminare gli elementi in quarantena: serve sempre la conferma e si può rimandare di altri 30 giorni.
 - **Cosa occupa spazio**: le 40 cartelle più pesanti (almeno 50 MB) di profilo, AppData, programmi e Windows, con il motivo per cui Tergo le gestisce o non le tocca. Legge solo le dimensioni e non elimina nulla.
-- **Storico**: spazio liberato in totale e negli ultimi 30 giorni, ultime pulizie e cache che ricrescono più in fretta dopo l'ultima Pulizia sicura. Riguarda solo le pulizie fatte dalla GUI.
+- **Storico**: spazio liberato in totale e negli ultimi 30 giorni, ultime pulizie e cache che ricrescono più in fretta dopo l'ultima Pulizia sicura. Riguarda solo le pulizie fatte dalla GUI. Ogni voce indica quali operazioni rientrano nel totale e quali sono riuscite senza una misura dello spazio (per esempio Docker e DISM).
 
 Ogni scheda ha anche il proprio pulsante nella barra flottante in basso; analisi e pulizie girano in background con avanzamento passo per passo e riepilogo finale. Le voci che richiedono l'amministratore si sbloccano con **Riavvia come admin (UAC)**.
 
@@ -146,10 +146,10 @@ tests/
 ## Test e portabilità
 
 ```powershell
-cargo test                                         # 30 unit test
+cargo test                                         # 32 unit test
 cargo clippy --all-targets -- -D warnings
 cargo clippy --features gui --bin tergo-gui -- -D warnings
-cargo test --features gui --bin tergo-gui          # 8 unit test della GUI
+cargo test --features gui --bin tergo-gui          # 11 unit test della GUI
 cargo test --features gui --bin tergo-gui -- --ignored   # clic, preferenze, storico e cache (richiede GPU)
 pwsh -NoProfile -File .\tests\e2e.ps1
 pwsh -NoProfile -File .\tests\e2e-orphans.ps1
