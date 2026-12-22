@@ -1,6 +1,6 @@
 [package]
 name = "tergo"
-version = "1.6.0"
+version = "1.7.0"
 edition = "2021"
 description = "Pulizia Windows minima e a rischio zero, compilata per questo PC"
 publish = false

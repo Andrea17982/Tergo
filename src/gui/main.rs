@@ -30,7 +30,14 @@ use tergo::cleaner::{
 use tergo::diskcleanup::{self, CleanupScan};
 use tergo::orphans::{self, OrphanReport, OrphanScanOptions, QuarantineItem};
 use tergo::sessions::{self, CliKind, SessionAction, SessionScan};
+use tergo::space::{self, SpaceItem};
 use tergo::win::{self, Profile, RecycleBinInfo};
+
+mod cache;
+mod history;
+mod prefs;
+use history::History;
+use prefs::Prefs;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -44,20 +51,80 @@ const PAGE_WINDOWS: usize = 2;
 const PAGE_SESSIONS: usize = 3;
 const PAGE_APPDATA: usize = 4;
 const PAGE_QUARANTINE: usize = 5;
+const PAGE_SPACE: usize = 6;
+const PAGE_HISTORY: usize = 7;
 
-const PAGES: [(Icon, &str); 6] = [
+const PAGES: [(Icon, &str); 8] = [
     (Icon::Flash, "Tutto in uno"),
     (Icon::Trash, "Pulizia sicura"),
     (Icon::Window, "Windows"),
     (Icon::Keyboard, "Sessioni AI"),
     (Icon::Folder, "Residui AppData"),
     (Icon::Layers, "Quarantena"),
+    (Icon::Search, "Cosa occupa spazio"),
+    (Icon::Calendar, "Storico"),
 ];
 
-const PAGE_KEYS: [&str; 6] = ["all", "clean", "windows", "sessions", "appdata", "quarantine"];
+const PAGE_KEYS: [&str; 8] =
+    ["all", "clean", "windows", "sessions", "appdata", "quarantine", "space", "history"];
+
+/// Dopo quanti giorni Tergo propone (mai da solo) di svuotare la quarantena.
+const QUARANTINE_DAYS: i64 = 30;
 
 const AGES: [u64; 4] = [24, 72, DEFAULT_AGE_HOURS, 720];
 const AGE_LABELS: [&str; 4] = ["24 ore", "3 giorni", "7 giorni", "30 giorni"];
+const DEFAULT_AGE_IDX: usize = 2;
+
+// ---------------------------------------------------------------------------
+// Tour iniziale
+// ---------------------------------------------------------------------------
+
+struct TourStep {
+    page: usize,
+    /// `None`: si mostra il logo di Tergo.
+    icon: Option<(Icon, Color)>,
+    title: &'static str,
+    body: &'static str,
+}
+
+const TOUR: [TourStep; 6] = [
+    TourStep {
+        page: PAGE_ALL,
+        icon: None,
+        title: "Benvenuto in Tergo",
+        body: "Tergo libera spazio su Windows con prudenza: tocca solo cache e file temporanei vecchi, mai documenti, Desktop o Download. L'analisi è in sola lettura e parte da sola.",
+    },
+    TourStep {
+        page: PAGE_ALL,
+        icon: Some((Icon::Flash, Color::BLUE)),
+        title: "Tutto in uno",
+        body: "Qui vedi lo spazio stimato e cosa verrà fatto. Accendi o spegni i gruppi, poi premi Pulisci tutto: una sola conferma e un riepilogo finale di ogni passo.",
+    },
+    TourStep {
+        page: PAGE_CLEAN,
+        icon: Some((Icon::Trash, Color::BLUE)),
+        title: "Pulizia sicura",
+        body: "Temporanei e cache di browser e strumenti di sviluppo. Scegli la soglia d'età: i file più recenti, in uso o in sola lettura restano sempre al loro posto.",
+    },
+    TourStep {
+        page: PAGE_WINDOWS,
+        icon: Some((Icon::Window, Color::INDIGO)),
+        title: "Windows e sessioni AI",
+        body: "Pulizia disco, DISM e Cestino passano dagli strumenti ufficiali Microsoft. Le sessioni AI si puliscono solo se concluse da oltre 24 ore e senza modifiche in sospeso.",
+    },
+    TourStep {
+        page: PAGE_APPDATA,
+        icon: Some((Icon::Folder, Color::ORANGE)),
+        title: "Residui e quarantena",
+        body: "Le cartelle di app disinstallate non vengono eliminate: vanno in quarantena e puoi ripristinarle dalla scheda Quarantena. Dopo 30 giorni Tergo ti propone di eliminarle, senza mai farlo da solo.",
+    },
+    TourStep {
+        page: PAGE_ALL,
+        icon: Some((Icon::Check, Color::GREEN)),
+        title: "Le tue scelte restano",
+        body: "Tergo ricorda ciò che attivi: alla prossima apertura ritrovi tutto com'era. In fondo a Tutto in uno puoi tornare ai valori predefiniti o rivedere questa guida.",
+    },
+];
 
 // ---------------------------------------------------------------------------
 // Formattazione
@@ -103,6 +170,17 @@ fn plural(n: usize, one: &str, many: &str) -> String {
     }
 }
 
+/// `batch-20261215-183049` -> `15/12/2026`; altrimenti il nome del lotto.
+fn batch_date(batch: &str) -> String {
+    let digits = batch.strip_prefix("batch-").and_then(|r| r.get(..8));
+    match digits {
+        Some(d) if d.bytes().all(|b| b.is_ascii_digit()) => {
+            format!("{}/{}/{}", &d[6..8], &d[4..6], &d[..4])
+        }
+        _ => batch.to_string(),
+    }
+}
+
 fn clip(text: &str, max_chars: usize) -> String {
     let count = text.chars().count();
     if count <= max_chars {
@@ -117,6 +195,7 @@ fn clip(text: &str, max_chars: usize) -> String {
 // Analisi (sola lettura)
 // ---------------------------------------------------------------------------
 
+#[derive(Default)]
 struct WinInfo {
     shader: CleanupScan,
     system: CleanupScan,
@@ -126,12 +205,115 @@ struct WinInfo {
     docker: bool,
 }
 
+/// Stato di una parte dell'analisi.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Part {
+    /// Mai letta: la pagina mostra l'attesa.
+    Missing,
+    /// Dell'analisi precedente: si mostra ma non si puo' agire.
+    Old,
+    Fresh,
+}
+
+const P_CLEAN: usize = 0;
+const P_WINDOWS: usize = 1;
+const P_SESSIONS: usize = 2;
+const P_APPDATA: usize = 3;
+const P_QUARANTINE: usize = 4;
+
 struct Scans {
+    parts: [Part; 5],
     report: ScanReport,
     win: WinInfo,
     sessions: SessionScan,
     appdata: OrphanReport,
     quarantine: Vec<QuarantineItem>,
+}
+
+/// Risultato di una delle cinque analisi, consegnato appena pronto.
+enum PartData {
+    Clean(Box<ScanReport>),
+    Windows(WinInfo),
+    Sessions(SessionScan),
+    AppData(OrphanReport),
+    Quarantine(Vec<QuarantineItem>),
+}
+
+fn empty_report() -> ScanReport {
+    ScanReport {
+        cats: Default::default(),
+        dev_targets: Default::default(),
+        notes: Default::default(),
+        skipped_roots: Vec::new(),
+        orphans: Vec::new(),
+    }
+}
+
+impl Scans {
+    fn empty() -> Scans {
+        Scans {
+            parts: [Part::Missing; 5],
+            report: empty_report(),
+            win: WinInfo::default(),
+            sessions: SessionScan::default(),
+            appdata: OrphanReport::default(),
+            quarantine: Vec::new(),
+        }
+    }
+
+    fn apply(&mut self, data: PartData) {
+        let part = match data {
+            PartData::Clean(r) => {
+                self.report = *r;
+                P_CLEAN
+            }
+            PartData::Windows(w) => {
+                self.win = w;
+                P_WINDOWS
+            }
+            PartData::Sessions(x) => {
+                self.sessions = x;
+                P_SESSIONS
+            }
+            PartData::AppData(a) => {
+                self.appdata = a;
+                P_APPDATA
+            }
+            PartData::Quarantine(q) => {
+                self.quarantine = q;
+                P_QUARANTINE
+            }
+        };
+        self.parts[part] = Part::Fresh;
+    }
+
+    /// Parti di cui ha bisogno una pagina.
+    fn needs(&self, page: usize) -> &[Part] {
+        match page {
+            PAGE_ALL => &self.parts,
+            PAGE_CLEAN..=PAGE_QUARANTINE => &self.parts[page - PAGE_CLEAN..=page - PAGE_CLEAN],
+            _ => &[],
+        }
+    }
+
+    /// Vero se tutti i dati della pagina sono dell'analisi in corso: solo allora si agisce.
+    fn ready(&self, page: usize) -> bool {
+        self.needs(page).iter().all(|p| *p == Part::Fresh)
+    }
+
+    /// Nessun dato, nemmeno vecchio, da mostrare nella pagina.
+    fn blank(&self, page: usize) -> bool {
+        let n = self.needs(page);
+        !n.is_empty() && n.iter().all(|p| *p == Part::Missing)
+    }
+
+    fn mark_old(&mut self) {
+        for p in &mut self.parts {
+            if *p == Part::Fresh {
+                *p = Part::Old;
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -143,36 +325,41 @@ struct Params {
     orphan_opts: OrphanScanOptions,
 }
 
-fn scan_everything(p: &Params) -> Scans {
-    // Le cinque analisi sono indipendenti: in parallelo il tempo e' quello della piu' lenta.
+/// Le cinque analisi sono indipendenti: girano in parallelo e ognuna consegna il
+/// proprio risultato appena finisce, senza aspettare la piu' lenta.
+fn scan_parts(p: &Params, emit: &(impl Fn(PartData) + Sync)) {
     thread::scope(|scope| {
-        let report = scope.spawn(|| {
-            cleaner::scan_all_with_opts(p.admin, p.age_hours, p.workers, &p.clean_opts)
+        scope.spawn(|| emit(PartData::Quarantine(orphans::list_quarantine())));
+        scope.spawn(|| {
+            let r = cleaner::scan_all_with_opts(p.admin, p.age_hours, p.workers, &p.clean_opts);
+            emit(PartData::Clean(Box::new(r)));
         });
-        let win = scope.spawn(|| WinInfo {
-            shader: diskcleanup::shader_scan(p.age_hours, p.workers),
-            system: if p.admin {
-                diskcleanup::system_scan(p.age_hours, p.workers)
-            } else {
-                CleanupScan::default()
-            },
-            recycle: win::recycle_bin_info(),
-            sageset_handlers: diskcleanup::cleanmgr_profile_handler_count(1),
-            storage_sense: diskcleanup::storage_sense_enabled(),
-            docker: diskcleanup::docker_available(),
+        scope.spawn(|| {
+            emit(PartData::Windows(WinInfo {
+                shader: diskcleanup::shader_scan(p.age_hours, p.workers),
+                system: if p.admin {
+                    diskcleanup::system_scan(p.age_hours, p.workers)
+                } else {
+                    CleanupScan::default()
+                },
+                recycle: win::recycle_bin_info(),
+                sageset_handlers: diskcleanup::cleanmgr_profile_handler_count(1),
+                storage_sense: diskcleanup::storage_sense_enabled(),
+                docker: diskcleanup::docker_available(),
+            }));
         });
-        let sessions = scope.spawn(sessions::scan_sessions);
-        let appdata =
-            scope.spawn(|| orphans::scan_orphans_with_opts(p.age_hours, p.workers, &p.orphan_opts));
-        let quarantine = orphans::list_quarantine();
-        Scans {
-            report: report.join().expect("analisi categorie"),
-            win: win.join().expect("analisi Windows"),
-            sessions: sessions.join().expect("analisi sessioni"),
-            appdata: appdata.join().expect("analisi AppData"),
-            quarantine,
-        }
-    })
+        scope.spawn(|| emit(PartData::Sessions(sessions::scan_sessions())));
+        scope.spawn(|| {
+            emit(PartData::AppData(orphans::scan_orphans_with_opts(p.age_hours, p.workers, &p.orphan_opts)));
+        });
+    });
+}
+
+/// Analisi completa bloccante, per catture e test.
+fn scan_everything(p: &Params) -> Scans {
+    let scans = std::sync::Mutex::new(Scans::empty());
+    scan_parts(p, &|data| scans.lock().expect("analisi").apply(data));
+    scans.into_inner().expect("analisi")
 }
 
 fn clean_estimate(report: &ScanReport, cats: &[bool; 6], opts: &CleanOptions) -> (u64, u64) {
@@ -263,30 +450,75 @@ impl Sel {
         }
     }
 
-    /// Dopo ogni analisi tiene solo le scelte ancora valide.
-    fn reconcile(&mut self, s: &Scans, admin: bool) {
-        let cand: HashSet<&PathBuf> = s.appdata.candidates.iter().map(|c| &c.path).collect();
-        self.appdata_off.retain(|p| cand.contains(p));
+    /// Dopo ogni analisi tiene solo le scelte per elemento ancora valide.
+    /// Le voci che richiedono amministratore, Docker o un profilo di Pulizia
+    /// disco restano come le ha scelte l'utente (cosi' la preferenza non va
+    /// persa): i piani le ignorano finche' non sono disponibili.
+    fn reconcile(&mut self, s: &Scans) {
         let q: HashSet<&PathBuf> = s.appdata.questionable.iter().map(|q| &q.candidate.path).collect();
-        self.questionable.retain(|p| q.contains(p));
+        if s.parts[P_APPDATA] == Part::Fresh {
+            self.questionable.retain(|p| q.contains(p));
+        }
         let k: HashSet<(String, String)> = s
             .quarantine
             .iter()
             .map(|i| (i.batch.clone(), i.rel_dir.clone()))
             .collect();
-        self.quarantine.retain(|key| k.contains(key));
-        if s.win.sageset_handlers == 0 {
-            self.sagerun = false;
+        if s.parts[P_QUARANTINE] == Part::Fresh {
+            self.quarantine.retain(|key| k.contains(key));
         }
-        if !s.win.docker {
-            self.docker = false;
+    }
+
+    /// Applica le preferenze salvate sopra i valori predefiniti. Si ricordano
+    /// solo scelte per categoria e i residui esclusi (scelta prudente): gli
+    /// elementi "in forse" e quelli da eliminare dalla quarantena vanno sempre
+    /// riscelti a mano.
+    fn apply_prefs(&mut self, p: &Prefs) {
+        for cat in CATS {
+            p.read_bool(&format!("cat.{}", cat.key()), &mut self.cats[cat.idx()]);
         }
-        if !admin {
-            self.cats[Cat::Prefetch.idx()] = false;
-            self.system_dumps = false;
-            self.delivery = false;
-            self.dism = false;
+        for t in DEV_TARGETS {
+            p.read_bool(&format!("dev.{}", t.key()), &mut self.clean_opts.dev_targets[t.idx()]);
         }
+        p.read_bool("dev.sola_lettura", &mut self.clean_opts.unlock_readonly_devcache);
+        for (key, value) in self.flags() {
+            p.read_bool(key, value);
+        }
+        self.appdata_off = p.paths("residui_esclusi").into_iter().collect();
+    }
+
+    fn write_prefs(&mut self, p: &mut Prefs) {
+        for cat in CATS {
+            p.set_bool(&format!("cat.{}", cat.key()), self.cats[cat.idx()]);
+        }
+        for t in DEV_TARGETS {
+            p.set_bool(&format!("dev.{}", t.key()), self.clean_opts.dev_targets[t.idx()]);
+        }
+        p.set_bool("dev.sola_lettura", self.clean_opts.unlock_readonly_devcache);
+        for (key, value) in self.flags() {
+            p.set_bool(key, *value);
+        }
+        p.set_paths("residui_esclusi", self.appdata_off.iter());
+    }
+
+    fn flags(&mut self) -> [(&'static str, &mut bool); 15] {
+        [
+            ("windows.shader", &mut self.shaders),
+            ("windows.dump_sistema", &mut self.system_dumps),
+            ("windows.sagerun", &mut self.sagerun),
+            ("windows.autoclean", &mut self.autoclean),
+            ("windows.delivery", &mut self.delivery),
+            ("windows.dism", &mut self.dism),
+            ("windows.docker", &mut self.docker),
+            ("windows.cestino", &mut self.recycle),
+            ("sessioni", &mut self.sessions),
+            ("appdata.shim", &mut self.shims),
+            ("tutto.pulizia", &mut self.inc_clean),
+            ("tutto.windows", &mut self.inc_windows),
+            ("tutto.sessioni", &mut self.inc_sessions),
+            ("tutto.appdata", &mut self.inc_appdata),
+            ("tutto.quarantena", &mut self.inc_purge),
+        ]
     }
 }
 
@@ -359,14 +591,18 @@ struct Planned {
     moved: u64,
 }
 
-fn plan_clean(s: &Scans, sel: &Sel) -> Vec<Planned> {
-    let (bytes, files) = clean_estimate(&s.report, &sel.cats, &sel.clean_opts);
+fn plan_clean(s: &Scans, sel: &Sel, admin: bool) -> Vec<Planned> {
+    let mut cats = sel.cats;
+    if !admin {
+        cats[Cat::Prefetch.idx()] = false;
+    }
+    let (bytes, files) = clean_estimate(&s.report, &cats, &sel.clean_opts);
     if files == 0 {
         return Vec::new();
     }
-    let n = sel.cats.iter().filter(|on| **on).count();
+    let n = cats.iter().filter(|on| **on).count();
     vec![Planned {
-        step: Step::Clean { cats: sel.cats, opts: sel.clean_opts.clone() },
+        step: Step::Clean { cats, opts: sel.clean_opts.clone() },
         line: format!(
             "Pulizia sicura: {} in {} file ({})",
             human(bytes),
@@ -537,7 +773,7 @@ fn plan_all(s: &Scans, sel: &Sel, admin: bool) -> Vec<Planned> {
         out.extend(plan_appdata(s, sel));
     }
     if sel.inc_clean {
-        out.extend(plan_clean(s, sel));
+        out.extend(plan_clean(s, sel, admin));
     }
     if sel.inc_windows {
         out.extend(plan_windows(s, sel, admin));
@@ -557,9 +793,10 @@ fn totals(plan: &[Planned]) -> (u64, u64) {
 // ---------------------------------------------------------------------------
 
 enum Msg {
-    Scanned(Box<Scans>),
+    Part(PartData),
+    ScanDone,
     Progress { index: usize, total: usize, label: &'static str },
-    Done(Box<Outcome>, Box<Scans>),
+    Done(Box<Outcome>),
 }
 
 struct Outcome {
@@ -567,6 +804,8 @@ struct Outcome {
     freed: u64,
     moved: u64,
     failures: usize,
+    /// E' stata eseguita la pulizia sicura: serve una nuova base per lo storico.
+    cleaned: bool,
 }
 
 /// Registro del lavoro: righe per il riepilogo e conteggio dei problemi.
@@ -594,6 +833,7 @@ fn send(tx: &Sender<Msg>, waker: &Option<Waker>, msg: Msg) {
 
 fn run_steps(steps: Vec<Step>, p: Params, tx: Sender<Msg>, waker: Option<Waker>) {
     let total = steps.len();
+    let cleaned = steps.iter().any(|s| matches!(s, Step::Clean { .. }));
     let mut log = Log { lines: Vec::new(), failures: 0 };
     let (mut freed, mut moved) = (0u64, 0u64);
     for (index, step) in steps.into_iter().enumerate() {
@@ -773,10 +1013,9 @@ fn run_steps(steps: Vec<Step>, p: Params, tx: Sender<Msg>, waker: Option<Waker>)
             }
         }
     }
-    send(&tx, &waker, Msg::Progress { index: total, total, label: "Analisi aggiornata" });
-    let scans = scan_everything(&p);
-    let outcome = Outcome { log: log.lines, freed, moved, failures: log.failures };
-    send(&tx, &waker, Msg::Done(Box::new(outcome), Box::new(scans)));
+    // L'analisi aggiornata parte subito dopo, a parti: il riepilogo non aspetta.
+    let outcome = Outcome { log: log.lines, freed, moved, failures: log.failures, cleaned };
+    send(&tx, &waker, Msg::Done(Box::new(outcome)));
 }
 
 // ---------------------------------------------------------------------------
@@ -806,6 +1045,11 @@ enum Act {
     OpenStorageSense,
     OpenStorage,
     Goto(usize),
+    ResetPrefs,
+    Tour,
+    Space,
+    Open(PathBuf),
+    Snooze,
 }
 
 const ICON_RGBA: &[u8; 64 * 64 * 4] = include_bytes!("../../assets/tergo.rgba");
@@ -818,7 +1062,17 @@ struct TergoGui {
     age_idx: usize,
     sel: Sel,
     orphan_opts: OrphanScanOptions,
-    scans: Option<Scans>,
+    scans: Scans,
+    /// Data dell'analisi salvata, finche' la si mostra al posto di quella nuova.
+    cached_at: Option<String>,
+    history: History,
+    history_error: Option<String>,
+    /// Alla prossima analisi delle cache si salva la base di confronto.
+    base_due: bool,
+    /// Giorno fino al quale non riproporre lo svuotamento della quarantena.
+    snooze_until: i64,
+    space: Option<Vec<SpaceItem>>,
+    space_rx: Option<Receiver<Vec<SpaceItem>>>,
     busy: Busy,
     rx: Option<Receiver<Msg>>,
     want_scan: bool,
@@ -826,6 +1080,15 @@ struct TergoGui {
     confirm_open: bool,
     outcome: Option<Outcome>,
     outcome_open: bool,
+    /// Preferenze lette all'avvio (anche voci sconosciute, conservate al salvataggio).
+    prefs: Prefs,
+    /// Ultimo testo scritto su disco: si riscrive solo quando cambia qualcosa.
+    saved_prefs: String,
+    /// Falso nelle catture headless: nessuna scrittura su disco.
+    persist: bool,
+    tour_step: usize,
+    tour_open: bool,
+    tour_done: bool,
 }
 
 fn system_dark() -> bool {
@@ -839,18 +1102,36 @@ fn system_dark() -> bool {
 }
 
 impl TergoGui {
-    fn new(page: usize) -> Self {
+    fn new(page: usize, prefs: Prefs, persist: bool) -> Self {
         let profile = win::build_profile();
-        let admin = profile.admin;
-        TergoGui {
+        let mut sel = Sel::new(profile.admin);
+        sel.apply_prefs(&prefs);
+        let age_idx = prefs
+            .get("eta_ore")
+            .and_then(|v| v.parse::<u64>().ok())
+            .and_then(|h| AGES.iter().position(|a| *a == h))
+            .unwrap_or(DEFAULT_AGE_IDX);
+        let mut orphan_opts = OrphanScanOptions::default();
+        prefs.read_bool("appdata.in_forse_recenti", &mut orphan_opts.include_recent_questionable);
+        let snooze_until = prefs.get("quarantena_rimandata_al").and_then(|v| v.parse().ok()).unwrap_or(0);
+        let mut tour_done = false;
+        prefs.read_bool("tour_visto", &mut tour_done);
+        let mut app = TergoGui {
             logo: None,
             profile,
             dark: system_dark(),
             page,
-            age_idx: 2,
-            sel: Sel::new(admin),
-            orphan_opts: OrphanScanOptions::default(),
-            scans: None,
+            age_idx,
+            sel,
+            orphan_opts,
+            scans: Scans::empty(),
+            cached_at: None,
+            history: History::load(),
+            history_error: None,
+            base_due: false,
+            snooze_until,
+            space: None,
+            space_rx: None,
             busy: Busy::Idle,
             rx: None,
             want_scan: true,
@@ -858,7 +1139,64 @@ impl TergoGui {
             confirm_open: false,
             outcome: None,
             outcome_open: false,
+            prefs,
+            saved_prefs: String::new(),
+            persist,
+            tour_step: 0,
+            tour_open: !tour_done,
+            tour_done,
+        };
+        app.saved_prefs = app.prefs_text();
+        if persist {
+            if let Some((scans, stamp)) = cache::load(&app.params()) {
+                app.scans = scans;
+                app.cached_at = Some(stamp);
+            }
         }
+        app
+    }
+
+    fn prefs_text(&mut self) -> String {
+        let mut p = self.prefs.clone();
+        self.sel.write_prefs(&mut p);
+        p.set("eta_ore", AGES[self.age_idx].to_string());
+        p.set_bool("appdata.in_forse_recenti", self.orphan_opts.include_recent_questionable);
+        p.set("quarantena_rimandata_al", self.snooze_until.to_string());
+        p.set_bool("tour_visto", self.tour_done);
+        p.to_text()
+    }
+
+    /// Salva le scelte appena cambiano: alla prossima apertura sono gia' pronte.
+    fn save_prefs(&mut self, ctx: &mut Context) {
+        if !self.persist {
+            return;
+        }
+        let text = self.prefs_text();
+        if text == self.saved_prefs {
+            return;
+        }
+        match Prefs::save_text(&text) {
+            Ok(()) => self.saved_prefs = text,
+            Err(e) => {
+                // Un solo avviso: si riprova al prossimo cambiamento.
+                self.saved_prefs = text;
+                ctx.toast(Some(Icon::Warning), format!("Preferenze non salvate: {e}"));
+            }
+        }
+    }
+
+    /// Torna alle scelte predefinite (prudenti) e rianalizza se cambia la soglia.
+    fn reset_prefs(&mut self, ctx: &mut Context) {
+        let rescan = self.age_idx != DEFAULT_AGE_IDX || self.orphan_opts.include_recent_questionable;
+        let quarantine = std::mem::take(&mut self.sel.quarantine);
+        self.sel = Sel::new(self.profile.admin);
+        self.sel.quarantine = quarantine;
+        self.age_idx = DEFAULT_AGE_IDX;
+        self.orphan_opts.include_recent_questionable = false;
+        if rescan {
+            self.start_scan(ctx);
+        }
+        ctx.toast(Some(Icon::Check), "Scelte predefinite ripristinate".to_string());
     }
 
     fn params(&self) -> Params {
@@ -885,14 +1223,35 @@ impl TergoGui {
         let p = self.params();
         self.rx = Some(rx);
         self.busy = Busy::Scanning;
+        self.scans.mark_old();
         thread::spawn(move || {
-            let scans = scan_everything(&p);
-            send(&tx, &waker, Msg::Scanned(Box::new(scans)));
+            // `Sender` e' condivisibile tra i thread dell'analisi.
+            scan_parts(&p, &|data| send(&tx, &waker, Msg::Part(data)));
+            send(&tx, &waker, Msg::ScanDone);
+        });
+    }
+
+    /// Dimensioni delle cartelle: su richiesta, indipendente dall'analisi.
+    fn start_space(&mut self, ctx: &Context) {
+        if self.space_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        let waker = ctx.waker();
+        let (admin, workers) = (self.profile.admin, self.profile.workers);
+        self.space_rx = Some(rx);
+        thread::spawn(move || {
+            let _ = tx.send(space::scan_space(admin, workers, 40, 50 << 20));
+            if let Some(w) = waker {
+                w.wake();
+            }
         });
     }
 
     fn start_steps(&mut self, ctx: &Context, steps: Vec<Step>) {
-        if !self.idle() || steps.is_empty() {
+        // Durante l'analisi si puo' gia' agire sulle parti pronte: ogni passo ricontrolla
+        // da solo cio' che tocca e i risultati residui dell'analisi vengono scartati.
+        if matches!(self.busy, Busy::Running { .. }) || steps.is_empty() {
             return;
         }
         let (tx, rx) = mpsc::channel();
@@ -904,6 +1263,19 @@ impl TergoGui {
     }
 
     fn poll(&mut self) {
+        if let Some(rx) = &self.space_rx {
+            match rx.try_recv() {
+                Ok(items) => {
+                    self.space = Some(items);
+                    self.space_rx = None;
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => {
+                    self.space.get_or_insert_with(Vec::new);
+                    self.space_rx = None;
+                }
+            }
+        }
         let Some(rx) = &self.rx else { return };
         let mut msgs = Vec::new();
         let mut closed = false;
@@ -919,22 +1291,39 @@ impl TergoGui {
         }
         for msg in msgs {
             match msg {
-                Msg::Scanned(scans) => {
-                    self.sel.reconcile(&scans, self.profile.admin);
-                    self.scans = Some(*scans);
+                Msg::Part(data) => {
+                    self.scans.apply(data);
+                    self.sel.reconcile(&self.scans);
+                    if self.base_due && self.scans.parts[P_CLEAN] == Part::Fresh {
+                        self.base_due = false;
+                        let r = self.history.set_base(&win::local_timestamp_compact(), &self.scans.report, self.persist);
+                        self.history_error = self.history_error.take().or(r.err());
+                    }
+                }
+                Msg::ScanDone => {
                     self.busy = Busy::Idle;
                     self.rx = None;
+                    self.cached_at = None;
+                    if self.persist {
+                        cache::save(&self.scans, &self.params(), &win::local_timestamp_compact());
+                    }
                 }
                 Msg::Progress { index, total, label } => {
                     self.busy = Busy::Running { index, total, label };
                 }
-                Msg::Done(outcome, scans) => {
-                    self.sel.reconcile(&scans, self.profile.admin);
-                    self.scans = Some(*scans);
+                Msg::Done(outcome) => {
+                    if outcome.freed + outcome.moved > 0 {
+                        let stamp = win::local_timestamp_compact();
+                        let r = self.history.add_run(&stamp, outcome.freed, outcome.moved, outcome.failures, self.persist);
+                        self.history_error = r.err();
+                    }
+                    self.base_due |= outcome.cleaned;
                     self.outcome = Some(*outcome);
                     self.outcome_open = true;
                     self.busy = Busy::Idle;
                     self.rx = None;
+                    self.scans.mark_old();
+                    self.want_scan = true;
                 }
             }
         }
@@ -951,6 +1340,23 @@ impl TergoGui {
             Act::Rescan => self.start_scan(ctx),
             Act::Goto(page) => {
                 self.page = page;
+                ctx.request_relayout();
+            }
+            Act::ResetPrefs => self.reset_prefs(ctx),
+            Act::Space => self.start_space(ctx),
+            Act::Open(path) => {
+                if let Err(code) = win::open_shell_uri(&path.to_string_lossy()) {
+                    ctx.toast(Some(Icon::Warning), format!("Cartella non aperta (codice {code})"));
+                }
+            }
+            Act::Snooze => {
+                self.snooze_until = today() + QUARANTINE_DAYS;
+                ctx.toast(Some(Icon::Check), "Te lo richiedo tra 30 giorni".to_string());
+            }
+            Act::Tour => {
+                self.tour_step = 0;
+                self.tour_open = true;
+                self.page = TOUR[0].page;
                 ctx.request_relayout();
             }
             Act::Confirm(p) => {
@@ -1022,6 +1428,24 @@ fn page_title(ui: &mut Ui, title: &str, subtitle: &str) {
     ui.space(6.0);
 }
 
+/// Accorcia `text` con un'ellissi finche' sta in `max_width` punti.
+fn fit_text(ui: &mut Ui, text: &str, max_width: f32) -> String {
+    let style = TextStyle::new(ui.ctx.theme.body_size);
+    let full = ui.layout_text(text, &style).size.x;
+    if full <= max_width {
+        return text.to_string();
+    }
+    let count = text.chars().count();
+    let mut n = ((count as f32 * max_width / full) as usize + 2).min(count);
+    loop {
+        let short = clip(text, n);
+        if n <= 4 || ui.layout_text(&short, &style).size.x <= max_width {
+            return short;
+        }
+        n -= 1;
+    }
+}
+
 /// Riga in stile Impostazioni: icona, titolo, dettaglio a destra e interruttore.
 #[allow(clippy::too_many_arguments)]
 fn toggle_row(
@@ -1036,16 +1460,29 @@ fn toggle_row(
     let id = Id::new(key);
     let (changed, _) = ui.scope_id(id, |ui| {
         ui.add_enabled(enabled, |ui| {
-            let mut row = SettingsRow::new(title);
+            // Il titolo cede spazio a dettaglio e interruttore: mai fuori dalla scheda.
+            let detail_w = if detail.is_empty() {
+                0.0
+            } else {
+                let style = TextStyle::new(ui.ctx.theme.body_size);
+                ui.layout_text(detail, &style).size.x + ui.spacing
+            };
+            let icon_w = if icon.is_some() { 40.0 } else { 0.0 };
+            let max = (ui.available_width() - detail_w - icon_w - 84.0).max(60.0);
+            let title = fit_text(ui, title, max);
+            let mut row = SettingsRow::new(&title);
             if let Some((i, c)) = icon {
                 row = row.icon(i, c);
             }
             let mut changed = false;
+            // Una voce non disponibile appare spenta, ma la scelta salvata resta.
+            let mut off = false;
+            let target = if enabled { on } else { &mut off };
             row.show(ui, |ui| {
                 if !detail.is_empty() {
                     ui.secondary(detail);
                 }
-                changed = ui.add(Toggle::new(on)).changed();
+                changed = ui.add(Toggle::new(target)).changed();
             });
             changed
         })
@@ -1116,11 +1553,14 @@ struct PageCtx<'a> {
     s: &'a Scans,
     sel: &'a mut Sel,
     admin: bool,
+    scanning: bool,
+    /// Elementi scaduti da proporre (vuoto se rimandati).
+    expired: &'a [QuarantineItem],
     act: &'a mut Act,
 }
 
 fn page_all(ui: &mut Ui, c: PageCtx) {
-    let PageCtx { s, sel, admin, act } = c;
+    let PageCtx { s, sel, admin, act, scanning, expired } = c;
     page_title(
         ui,
         "Tutto in uno",
@@ -1131,6 +1571,23 @@ fn page_all(ui: &mut Ui, c: PageCtx) {
 
     ui.card(|ui| {
         let tc = ui.surface.text_color();
+        if plan.is_empty() && !s.ready(PAGE_ALL) {
+            ui.horizontal(|ui| {
+                ui.add(Spinner::new().size(26.0));
+                ui.styled_text("Analisi in corso…", TextStyle::new(28.0).weight(Weight::Bold), tc);
+            });
+            ui.secondary("I gruppi si riempiono qui sotto appena sono pronti.");
+            return;
+        }
+        if plan.is_empty() {
+            ui.horizontal(|ui| {
+                let r = ui.allocate(vec2(34.0, 34.0));
+                ui.painter().icon(r.center(), 30.0, Icon::Check, Color::GREEN);
+                ui.styled_text("Tutto in ordine", TextStyle::new(28.0).weight(Weight::Bold), tc);
+            });
+            ui.secondary("Con le scelte attuali non c'è nulla da liberare. Attiva altre voci nelle schede o rianalizza più avanti.");
+            return;
+        }
         ui.caption("SPAZIO STIMATO");
         ui.styled_text(&human(freed + moved), TextStyle::new(44.0).weight(Weight::Bold), tc);
         let detail = if moved > 0 {
@@ -1146,7 +1603,7 @@ fn page_all(ui: &mut Ui, c: PageCtx) {
         ui.secondary(&detail);
     });
 
-    let clean = plan_clean(s, sel);
+    let clean = plan_clean(s, sel, admin);
     let windows = plan_windows(s, sel, admin);
     let sessions = plan_sessions(s, sel);
     let appdata = plan_appdata(s, sel);
@@ -1163,13 +1620,25 @@ fn page_all(ui: &mut Ui, c: PageCtx) {
             (_, m) => format!("{n} · {}", human(f + m)),
         }
     };
+    expiry_card(ui, expired, act);
+    let sessions_empty = if sel.sessions { "nessuna sessione conclusa" } else { "spenta nella scheda" };
+    let purge_empty = if s.quarantine.is_empty() { "quarantena vuota" } else { "nessun elemento scelto" };
     let groups: [(usize, Icon, Color, &str, String); 5] = [
         (PAGE_CLEAN, Icon::Trash, Color::BLUE, "Pulizia sicura", summary(&clean, "niente da pulire")),
-        (PAGE_WINDOWS, Icon::Window, Color::INDIGO, "Windows", summary(&windows, "da scegliere nella scheda")),
-        (PAGE_SESSIONS, Icon::Keyboard, Color::PURPLE, "Sessioni AI", summary(&sessions, "da attivare nella scheda")),
+        (PAGE_WINDOWS, Icon::Window, Color::INDIGO, "Windows", summary(&windows, "niente da fare ora")),
+        (PAGE_SESSIONS, Icon::Keyboard, Color::PURPLE, "Sessioni AI", summary(&sessions, sessions_empty)),
         (PAGE_APPDATA, Icon::Folder, Color::ORANGE, "Residui AppData", summary(&appdata, "nessun residuo")),
-        (PAGE_QUARANTINE, Icon::Layers, Color::RED, "Svuota quarantena", summary(&purge, "nessun elemento scelto")),
+        (PAGE_QUARANTINE, Icon::Layers, Color::RED, "Svuota quarantena", summary(&purge, purge_empty)),
     ];
+    let groups = groups.map(|(page, icon, color, title, detail)| {
+        // Nessun dato: attesa. Dato vecchio: si vede, ma e' segnato come in aggiornamento.
+        let detail = match s.parts[page - PAGE_CLEAN] {
+            Part::Missing => "analisi…".to_string(),
+            Part::Old => format!("{detail} · aggiorno…"),
+            Part::Fresh => detail,
+        };
+        (page, icon, color, title, detail)
+    });
     section(ui, "Cosa verrà fatto", |ui| {
         for (i, (page, icon, color, title, detail)) in groups.iter().enumerate() {
             if i > 0 {
@@ -1206,10 +1675,23 @@ fn page_all(ui: &mut Ui, c: PageCtx) {
             }
         });
     }
+    section(ui, "Preferenze", |ui| {
+        ui.secondary("Tergo ricorda le voci che attivi o spegni in ogni scheda. Gli elementi \"in forse\" e quelli da eliminare dalla quarantena vanno sempre scelti di nuovo.");
+        ui.horizontal(|ui| {
+            ui.add_enabled(!scanning, |ui| {
+                if ui.add(Button::new("Ripristina predefinite").icon(Icon::Backward)).clicked() {
+                    *act = Act::ResetPrefs;
+                }
+            });
+            if ui.add(Button::new("Rivedi il tour").icon(Icon::Info)).clicked() {
+                *act = Act::Tour;
+            }
+        });
+    });
 }
 
 fn page_clean(ui: &mut Ui, c: PageCtx, age_idx: &mut usize) {
-    let PageCtx { s, sel, admin, act } = c;
+    let PageCtx { s, sel, admin, act, scanning, .. } = c;
     page_title(
         ui,
         "Pulizia sicura",
@@ -1217,9 +1699,12 @@ fn page_clean(ui: &mut Ui, c: PageCtx, age_idx: &mut usize) {
     );
     ui.horizontal(|ui| {
         ui.secondary("Tocca solo file più vecchi di");
-        if ui.add(Segmented::new(age_idx, &AGE_LABELS).fit()).changed() {
-            *act = Act::Rescan;
-        }
+        // Cambiare soglia rilancia l'analisi: si aspetta che finisca quella in corso.
+        ui.add_enabled(!scanning, |ui| {
+            if ui.add(Segmented::new(age_idx, &AGE_LABELS).fit()).changed() {
+                *act = Act::Rescan;
+            }
+        });
     });
     ui.space(4.0);
     let r = &s.report;
@@ -1322,7 +1807,7 @@ fn page_clean(ui: &mut Ui, c: PageCtx, age_idx: &mut usize) {
 }
 
 fn page_windows(ui: &mut Ui, c: PageCtx) {
-    let PageCtx { s, sel, admin, act } = c;
+    let PageCtx { s, sel, admin, act, .. } = c;
     let w = &s.win;
     page_title(
         ui,
@@ -1336,15 +1821,23 @@ fn page_windows(ui: &mut Ui, c: PageCtx) {
             None => "Non disponibile",
         };
         info_row(ui, Some((Icon::Sun, Color::GREEN)), "Pulizia automatica di Windows", state);
+        note(
+            ui,
+            if w.storage_sense == Some(true) {
+                "Windows pulisce da solo temporanei e Cestino secondo le regole scelte in Impostazioni."
+            } else {
+                "Windows non offre un comando pubblico per avviarlo subito: attivalo in Impostazioni e pulirà temporanei e Cestino da solo."
+            },
+        );
+        ui.space(2.0);
         ui.horizontal(|ui| {
             if ui.add(Button::new("Apri Sensore memoria").icon(Icon::Gear)).clicked() {
                 *act = Act::OpenStorageSense;
             }
-            if ui.add(Button::new("Archiviazione").plain()).clicked() {
+            if ui.add(Button::new("Archiviazione").icon(Icon::Grid)).clicked() {
                 *act = Act::OpenStorage;
             }
         });
-        note(ui, "Windows non offre un comando pubblico per avviarlo subito: attivalo in Impostazioni e pulirà temporanei e Cestino da solo.");
     });
 
     section(ui, "Pulizia disco di Windows", |ui| {
@@ -1368,12 +1861,13 @@ fn page_windows(ui: &mut Ui, c: PageCtx) {
             "autoclean",
             Some((Icon::Download, Color::TEAL)),
             "Residui degli aggiornamenti",
-            "",
+            "cleanmgr /autoclean",
             &mut sel.autoclean,
             true,
         );
+        ui.space(4.0);
         ui.horizontal(|ui| {
-            if ui.add(Button::new("Apri Pulizia disco")).clicked() {
+            if ui.add(Button::new("Apri Pulizia disco").icon(Icon::Window)).clicked() {
                 *act = Act::Confirm(Pending {
                     title: "Aprire Pulizia disco di Windows?".into(),
                     lines: vec!["Si apre la finestra ufficiale Microsoft (cleanmgr /d).".into()],
@@ -1383,7 +1877,7 @@ fn page_windows(ui: &mut Ui, c: PageCtx) {
                     steps: vec![Step::CleanmgrGui],
                 });
             }
-            if ui.add(Button::new("Configura profilo").plain()).clicked() {
+            if ui.add(Button::new("Configura profilo").icon(Icon::Sliders)).clicked() {
                 *act = Act::Confirm(Pending {
                     title: "Configurare il profilo di Pulizia disco?".into(),
                     lines: vec!["Scegli una volta le caselle (cleanmgr /sageset:1); poi Tergo potrà ripeterle in silenzio.".into()],
@@ -1423,7 +1917,7 @@ fn page_windows(ui: &mut Ui, c: PageCtx) {
             "delivery",
             Some((Icon::Download, Color::BLUE)),
             "Delivery Optimization",
-            if admin { "" } else { need },
+            if admin { "cache di Windows Update" } else { need },
             &mut sel.delivery,
             admin,
         );
@@ -1433,7 +1927,7 @@ fn page_windows(ui: &mut Ui, c: PageCtx) {
             "dism",
             Some((Icon::Layers, Color::INDIGO)),
             "DISM component store",
-            if admin { "lento" } else { need },
+            if admin { "può richiedere minuti" } else { need },
             &mut sel.dism,
             admin,
         );
@@ -1453,13 +1947,16 @@ fn page_windows(ui: &mut Ui, c: PageCtx) {
             "recycle",
             Some((Icon::Trash, Color::RED)),
             "Svuota il Cestino",
-            &human(w.recycle.bytes),
+            &if w.recycle.items > 0 { human(w.recycle.bytes) } else { "vuoto".into() },
             &mut sel.recycle,
             w.recycle.items > 0,
         );
     });
-    if !admin && ui.add(Button::new("Riavvia come amministratore").icon(Icon::User)).clicked() {
-        *act = Act::Elevate;
+    if !admin {
+        note(ui, "Le voci disattivate richiedono l'amministratore: le tue scelte restano salvate e tornano attive dopo il riavvio con UAC.");
+        if ui.add(Button::new("Riavvia come amministratore").icon(Icon::User)).clicked() {
+            *act = Act::Elevate;
+        }
     }
 }
 
@@ -1516,7 +2013,7 @@ fn page_sessions(ui: &mut Ui, c: PageCtx) {
 }
 
 fn page_appdata(ui: &mut Ui, c: PageCtx, recent_questionable: &mut bool) {
-    let PageCtx { s, sel, act, .. } = c;
+    let PageCtx { s, sel, act, scanning, .. } = c;
     page_title(
         ui,
         "Residui AppData",
@@ -1532,12 +2029,12 @@ fn page_appdata(ui: &mut Ui, c: PageCtx, recent_questionable: &mut bool) {
                 ui.separator();
             }
             let mut on = !sel.appdata_off.contains(&cand.path);
-            let detail = format!("{} · {} g", human(cand.bytes), cand.idle_days);
+            let detail = format!("{} · {} giorni", human(cand.bytes), cand.idle_days);
             if toggle_row(
                 ui,
                 ("cand", &cand.path),
                 None,
-                &clip(&cand.display_path(), 46),
+                &cand.display_path(),
                 &detail,
                 &mut on,
                 true,
@@ -1561,12 +2058,12 @@ fn page_appdata(ui: &mut Ui, c: PageCtx, recent_questionable: &mut bool) {
             }
             let cand = &q.candidate;
             let mut on = sel.questionable.contains(&cand.path);
-            let detail = format!("{} · {} g", human(cand.bytes), cand.idle_days);
+            let detail = format!("{} · {} giorni", human(cand.bytes), cand.idle_days);
             if toggle_row(
                 ui,
                 ("q", &cand.path),
                 None,
-                &clip(&cand.display_path(), 46),
+                &cand.display_path(),
                 &detail,
                 &mut on,
                 true,
@@ -1587,7 +2084,7 @@ fn page_appdata(ui: &mut Ui, c: PageCtx, recent_questionable: &mut bool) {
             "Mostra anche quelli fermi da 30 giorni",
             "",
             recent_questionable,
-            true,
+            !scanning,
         ) {
             *act = Act::Rescan;
         }
@@ -1600,7 +2097,7 @@ fn page_appdata(ui: &mut Ui, c: PageCtx, recent_questionable: &mut bool) {
                 ui,
                 "shims",
                 Some((Icon::Link, Color::gray(0.55))),
-                &clip(&names.join(", "), 40),
+                &names.join(", "),
                 "target mancante",
                 &mut sel.shims,
                 true,
@@ -1616,12 +2113,13 @@ fn page_appdata(ui: &mut Ui, c: PageCtx, recent_questionable: &mut bool) {
 }
 
 fn page_quarantine(ui: &mut Ui, c: PageCtx) {
-    let PageCtx { s, sel, act, .. } = c;
+    let PageCtx { s, sel, act, expired, .. } = c;
     page_title(
         ui,
         "Quarantena",
         "Tutto ciò che Tergo ha spostato. Ripristina gli elementi o eliminali per liberare davvero lo spazio.",
     );
+    expiry_card(ui, expired, act);
     let total: u64 = s.quarantine.iter().map(|i| i.bytes).sum();
     section(ui, &format!("{} · {}", plural(s.quarantine.len(), "elemento", "elementi"), human(total)), |ui| {
         if s.quarantine.is_empty() {
@@ -1629,12 +2127,12 @@ fn page_quarantine(ui: &mut Ui, c: PageCtx) {
             return;
         }
         ui.horizontal(|ui| {
-            if ui.add(Button::new("Seleziona tutto").plain().small()).clicked() {
+            if ui.add(Button::new("Seleziona tutto").small()).clicked() {
                 for i in &s.quarantine {
                     sel.quarantine.insert((i.batch.clone(), i.rel_dir.clone()));
                 }
             }
-            if ui.add(Button::new("Nessuno").plain().small()).clicked() {
+            if ui.add(Button::new("Nessuno").small()).clicked() {
                 sel.quarantine.clear();
             }
         });
@@ -1642,12 +2140,12 @@ fn page_quarantine(ui: &mut Ui, c: PageCtx) {
             ui.separator();
             let key = (item.batch.clone(), item.rel_dir.clone());
             let mut on = sel.quarantine.contains(&key);
-            let detail = format!("{} · {}", human(item.bytes), item.kind);
+            let detail = format!("{} · {}", human(item.bytes), batch_date(&item.batch));
             if toggle_row(
                 ui,
                 ("k", &key),
                 None,
-                &clip(&item.original_label(), 46),
+                &item.original_label(),
                 &detail,
                 &mut on,
                 true,
@@ -1672,14 +2170,170 @@ fn page_quarantine(ui: &mut Ui, c: PageCtx) {
                 true,
             );
         });
-        let _ = act;
     }
+}
+
+fn today() -> i64 {
+    history::day_of(&win::local_timestamp_compact()).unwrap_or(0)
+}
+
+/// Elementi in quarantena da almeno `QUARANTINE_DAYS` giorni. Un lotto senza data
+/// leggibile non scade mai.
+fn expired_items(items: &[QuarantineItem], today: i64) -> Vec<QuarantineItem> {
+    items
+        .iter()
+        .filter(|i| {
+            i.batch
+                .strip_prefix("batch-")
+                .and_then(history::day_of)
+                .is_some_and(|d| today - d >= QUARANTINE_DAYS)
+        })
+        .cloned()
+        .collect()
+}
+
+fn purge_pending(items: &[QuarantineItem], title: &str) -> Pending {
+    let bytes: u64 = items.iter().map(|i| i.bytes).sum();
+    let mut lines = vec![format!("{} ({}).", plural(items.len(), "elemento", "elementi"), human(bytes))];
+    lines.extend(items.iter().map(|i| format!("•  {} ({})", i.original_label(), human(i.bytes))));
+    Pending {
+        title: title.into(),
+        lines,
+        note: "Eliminazione definitiva: non saranno più recuperabili.".into(),
+        confirm: "Elimina".into(),
+        destructive: true,
+        steps: vec![Step::Purge(items.to_vec())],
+    }
+}
+
+/// Proposta di svuotamento: solo un invito, l'eliminazione passa sempre dalla conferma.
+fn expiry_card(ui: &mut Ui, expired: &[QuarantineItem], act: &mut Act) {
+    if expired.is_empty() {
+        return;
+    }
+    let bytes: u64 = expired.iter().map(|i| i.bytes).sum();
+    section(ui, "In quarantena da oltre 30 giorni", |ui| {
+        ui.secondary(&format!(
+            "{} · {}. Se non ti sono mancati puoi eliminarli per liberare davvero lo spazio.",
+            plural(expired.len(), "elemento", "elementi"),
+            human(bytes)
+        ));
+        ui.horizontal(|ui| {
+            if ui.add(Button::new("Elimina…").icon(Icon::Trash)).clicked() {
+                *act = Act::Confirm(purge_pending(expired, "Eliminare gli elementi scaduti?"));
+            }
+            if ui.add(Button::new("Tieni altri 30 giorni").icon(Icon::Calendar)).clicked() {
+                *act = Act::Snooze;
+            }
+        });
+    });
+}
+
+fn page_space(ui: &mut Ui, items: Option<&[SpaceItem]>, measuring: bool, act: &mut Act) {
+    page_title(
+        ui,
+        "Cosa occupa spazio",
+        "Le cartelle più pesanti, in sola lettura: da qui Tergo non elimina nulla.",
+    );
+    let Some(items) = items else {
+        ui.space(40.0);
+        ui.align = Align::Center;
+        ui.add(Spinner::new().size(28.0));
+        ui.secondary("Misuro le cartelle: può richiedere qualche minuto, intanto puoi usare le altre schede.");
+        return;
+    };
+    ui.add_enabled(!measuring, |ui| {
+        let label = if measuring { "Misuro…" } else { "Misura di nuovo" };
+        if ui.add(Button::new(label).icon(Icon::Search)).clicked() {
+            *act = Act::Space;
+        }
+    });
+    section(ui, "Cartelle più pesanti", |ui| {
+        if items.is_empty() {
+            ui.secondary("Nessuna cartella leggibile oltre 50 MB.");
+        }
+        for (i, item) in items.iter().enumerate() {
+            if i > 0 {
+                ui.separator();
+            }
+            ui.scope_id(Id::new(("space", &item.path)), |ui| {
+                let max = (ui.available_width() - 40.0 - 170.0).max(60.0);
+                let title = fit_text(ui, &item.label, max);
+                let (icon, color) = if item.handled { (Icon::Check, Color::GREEN) } else { (Icon::Folder, Color::gray(0.55)) };
+                SettingsRow::new(&title).icon(icon, color).show(ui, |ui| {
+                    ui.secondary(&human(item.bytes));
+                    if ui.add(Button::new("Apri").plain().small()).clicked() {
+                        *act = Act::Open(item.path.clone());
+                    }
+                });
+                ui.caption(&item.reason);
+            });
+        }
+    });
+    note(ui, "Verde: Tergo può liberarne almeno una parte. Restano esclusi i file solo nel cloud e le cartelle non leggibili; in Windows i file condivisi (WinSxS) possono risultare contati due volte.");
+}
+
+fn page_history(ui: &mut Ui, h: &History, s: &Scans) {
+    page_title(ui, "Storico", "Quanto hai liberato con questa finestra e cosa torna a crescere.");
+    let today = today();
+    let (all, month) = h.freed(today);
+    ui.card(|ui| {
+        let tc = ui.surface.text_color();
+        ui.caption("LIBERATI IN TOTALE");
+        ui.styled_text(&human(all), TextStyle::new(44.0).weight(Weight::Bold), tc);
+        ui.secondary(&format!(
+            "{} negli ultimi 30 giorni · {}",
+            human(month),
+            plural(h.runs.len(), "pulizia", "pulizie")
+        ));
+    });
+    section(ui, "Cosa ricresce più in fretta", |ui| {
+        if s.parts[P_CLEAN] == Part::Missing {
+            ui.secondary("Analisi in corso…");
+            return;
+        }
+        let growth = h.growth(&s.report, today);
+        if growth.is_empty() {
+            ui.secondary("Serve almeno un giorno dall'ultima Pulizia sicura per vedere cosa è ricresciuto.");
+        }
+        for (i, g) in growth.iter().take(8).enumerate() {
+            if i > 0 {
+                ui.separator();
+            }
+            let days = plural(g.days as usize, "giorno", "giorni");
+            info_row(ui, None, g.title, &format!("+{} in {days} · {} al giorno", human(g.bytes), human(g.per_day)));
+        }
+    });
+    section(ui, "Ultime pulizie", |ui| {
+        if h.runs.is_empty() {
+            ui.secondary("Ancora nessuna pulizia registrata.");
+        }
+        for (i, r) in h.runs.iter().rev().take(20).enumerate() {
+            if i > 0 {
+                ui.separator();
+            }
+            let mut detail = format!("{} liberati", human(r.freed));
+            if r.moved > 0 {
+                detail.push_str(&format!(" · {} in quarantena", human(r.moved)));
+            }
+            if r.failures > 0 {
+                detail.push_str(&format!(" · {}", plural(r.failures as usize, "avviso", "avvisi")));
+            }
+            info_row(ui, None, &history::pretty(&r.stamp), &detail);
+        }
+    });
+    note(ui, "Le cache dei browser si confrontano solo se i browser erano chiusi. Le pulizie fatte da console non sono comprese.");
 }
 
 // ---------------------------------------------------------------------------
 // Barra d'azione flottante
 // ---------------------------------------------------------------------------
 
+/// Rientro del testo dal bordo a capsula e margine dopo i pulsanti.
+const BAR_INSET: f32 = 12.0;
+const BAR_TRAIL: f32 = 2.0;
+
+#[allow(clippy::too_many_arguments)]
 fn action_bar(
     ctx: &mut Context,
     area: Rect,
@@ -1688,30 +2342,47 @@ fn action_bar(
     sel: &Sel,
     admin: bool,
     enabled: bool,
+    scanning: bool,
+    cached_at: Option<&str>,
 ) -> Act {
     let mut act = Act::None;
-    let w = (area.width() - 48.0).clamp(320.0, 620.0);
+    let w = (area.width() - 64.0).clamp(320.0, 620.0);
     let r = Rect::from_center_size(vec2(area.center().x, area.max.y - 52.0), vec2(w, 64.0));
     let (plan, title, button) = match page {
         PAGE_ALL => (plan_all(s, sel, admin), "Eseguire la pulizia Tutto in uno?", "Pulisci tutto"),
-        PAGE_CLEAN => (plan_clean(s, sel), "Eseguire la pulizia sicura?", "Pulisci"),
+        PAGE_CLEAN => (plan_clean(s, sel, admin), "Eseguire la pulizia sicura?", "Pulisci"),
         PAGE_WINDOWS => (plan_windows(s, sel, admin), "Eseguire le pulizie di Windows?", "Esegui"),
         PAGE_SESSIONS => (plan_sessions(s, sel), "Pulire le sessioni AI concluse?", "Pulisci"),
         PAGE_APPDATA => (plan_appdata(s, sel), "Spostare in quarantena?", "Sposta"),
         _ => (Vec::new(), "", ""),
     };
     Panel::new("action-bar", r).corner(Corner::Capsule).padding(12.0).show(ctx, |ui| {
+        if scanning && !s.ready(page) {
+            ui.horizontal(|ui| {
+                ui.space(BAR_INSET);
+                ui.add(Spinner::new().size(22.0));
+                ui.vertical(ui.available_width(), |ui| {
+                    ui.strong("Analisi in corso…");
+                    match cached_at {
+                        Some(at) => ui.caption(&format!("Vedi i dati del {}: li sto aggiornando", history::pretty(at))),
+                        None => ui.caption("Le stime si aggiornano tra poco"),
+                    };
+                });
+            });
+            return;
+        }
         if page == PAGE_QUARANTINE {
             let items = chosen_quarantine(s, sel);
             let bytes: u64 = items.iter().map(|i| i.bytes).sum();
             ui.horizontal(|ui| {
-                let text_w = (ui.available_width() - 290.0).max(80.0);
+                ui.space(BAR_INSET);
+                let text_w = (ui.available_width() - 290.0 - BAR_TRAIL).max(80.0);
                 ui.vertical(text_w, |ui| {
                     ui.strong(&plural(items.len(), "selezionato", "selezionati"));
                     ui.caption(&human(bytes));
                 });
                 ui.add_enabled(enabled && !items.is_empty(), |ui| {
-                    if ui.add(Button::new("Ripristina").width(120.0)).clicked() {
+                    if ui.add(Button::new("Ripristina").icon(Icon::Backward).width(135.0)).clicked() {
                         act = Act::Confirm(Pending {
                             title: "Ripristinare gli elementi selezionati?".into(),
                             lines: vec![format!("{} ({}).", plural(items.len(), "elemento", "elementi"), human(bytes))],
@@ -1721,18 +2392,12 @@ fn action_bar(
                             steps: vec![Step::Restore(items.clone())],
                         });
                     }
-                    if ui
-                        .add(Button::new("Elimina").tinted(Color::RED).width(150.0))
-                        .clicked()
-                    {
-                        act = Act::Confirm(Pending {
-                            title: "Eliminare definitivamente?".into(),
-                            lines: vec![format!("{} ({}).", plural(items.len(), "elemento", "elementi"), human(bytes))],
-                            note: "Eliminazione definitiva: non saranno più recuperabili.".into(),
-                            confirm: "Elimina".into(),
-                            destructive: true,
-                            steps: vec![Step::Purge(items.clone())],
-                        });
+                    let mut del = Button::new("Elimina").icon(Icon::Trash).width(135.0);
+                    if !items.is_empty() {
+                        del = del.tinted(Color::RED);
+                    }
+                    if ui.add(del).clicked() {
+                        act = Act::Confirm(purge_pending(&items, "Eliminare definitivamente?"));
                     }
                 });
             });
@@ -1740,7 +2405,8 @@ fn action_bar(
         }
         let (freed, moved) = totals(&plan);
         ui.horizontal(|ui| {
-            let text_w = (ui.available_width() - 190.0).max(80.0);
+                ui.space(BAR_INSET);
+            let text_w = (ui.available_width() - 180.0 - BAR_TRAIL).max(80.0);
             ui.vertical(text_w, |ui| {
                 if plan.is_empty() {
                     ui.strong("Niente da fare");
@@ -1749,17 +2415,22 @@ fn action_bar(
                     ui.strong(&plural(plan.len(), "azione", "azioni"));
                     let mut parts = Vec::new();
                     if freed > 0 {
-                        parts.push(format!("{} liberati", human(freed)));
+                        parts.push(format!("{} da liberare", human(freed)));
                     }
                     if moved > 0 {
-                        parts.push(format!("{} in quarantena", human(moved)));
+                        parts.push(format!("{} da mettere in quarantena", human(moved)));
                     }
                     ui.caption(&if parts.is_empty() { "stima non disponibile".to_string() } else { parts.join(" · ") });
                 }
             });
             ui.add_enabled(enabled && !plan.is_empty(), |ui| {
                 let label = button;
-                if ui.add(Button::new(label).prominent().width(170.0)).clicked() {
+                // Da spento resta neutro: il testo bianco su blu sbiadito non si legge.
+                let mut b = Button::new(label).width(170.0);
+                if !plan.is_empty() {
+                    b = b.prominent();
+                }
+                if ui.add(b).clicked() {
                     if let Some(p) = pending_for(title, plan_for_page(page, s, sel, admin), label) {
                         act = Act::Confirm(p);
                     }
@@ -1773,7 +2444,7 @@ fn action_bar(
 fn plan_for_page(page: usize, s: &Scans, sel: &Sel, admin: bool) -> Vec<Planned> {
     match page {
         PAGE_ALL => plan_all(s, sel, admin),
-        PAGE_CLEAN => plan_clean(s, sel),
+        PAGE_CLEAN => plan_clean(s, sel, admin),
         PAGE_WINDOWS => plan_windows(s, sel, admin),
         PAGE_SESSIONS => plan_sessions(s, sel),
         PAGE_APPDATA => plan_appdata(s, sel),
@@ -1805,7 +2476,19 @@ impl App for TergoGui {
         let side = rect(14.0, 14.0, 236.0, screen.height() - 28.0);
         let main = Rect { min: vec2(side.max.x + 8.0, 0.0), max: screen.max };
         let admin = self.profile.admin;
-        let enabled = self.idle();
+        let enabled = !matches!(self.busy, Busy::Running { .. });
+        let scanning = matches!(self.busy, Busy::Scanning);
+        if let Some(e) = self.history_error.take() {
+            ctx.toast(Some(Icon::Warning), format!("Storico non salvato: {e}"));
+        }
+        if self.page == PAGE_SPACE && self.space.is_none() {
+            self.start_space(ctx);
+        }
+        let expired = if self.scans.parts[P_QUARANTINE] == Part::Fresh && today() >= self.snooze_until {
+            expired_items(&self.scans.quarantine, today())
+        } else {
+            Vec::new()
+        };
         let mut act = Act::None;
 
         // Contenuto della pagina.
@@ -1814,7 +2497,10 @@ impl App for TergoGui {
         let age_before = self.age_idx;
         let recent_before = self.orphan_opts.include_recent_questionable;
         {
-            let scans = self.scans.as_ref();
+            let s = &self.scans;
+            let history = &self.history;
+            let space = self.space.as_deref();
+            let measuring = self.space_rx.is_some();
             let sel = &mut self.sel;
             let age_idx = &mut self.age_idx;
             let recent = &mut self.orphan_opts.include_recent_questionable;
@@ -1826,20 +2512,22 @@ impl App for TergoGui {
                     .content_width(column)
                     .fade(18.0, 90.0)
                     .show(ui, |ui| {
-                        let Some(s) = scans else {
+                        if s.blank(page) {
                             page_title(ui, PAGES[page].1, "");
                             spinner_page(ui);
                             return;
-                        };
+                        }
                         ui.add_enabled(enabled, |ui| {
-                            let pc = PageCtx { s, sel, admin, act: act_ref };
+                            let pc = PageCtx { s, sel, admin, scanning, expired: &expired, act: act_ref };
                             match page {
                                 PAGE_ALL => page_all(ui, pc),
                                 PAGE_CLEAN => page_clean(ui, pc, age_idx),
                                 PAGE_WINDOWS => page_windows(ui, pc),
                                 PAGE_SESSIONS => page_sessions(ui, pc),
                                 PAGE_APPDATA => page_appdata(ui, pc, recent),
-                                _ => page_quarantine(ui, pc),
+                                PAGE_QUARANTINE => page_quarantine(ui, pc),
+                                PAGE_HISTORY => page_history(ui, history, s),
+                                _ => page_space(ui, space, measuring, pc.act),
                             }
                         });
                     });
@@ -1852,7 +2540,6 @@ impl App for TergoGui {
         // Barra laterale.
         let status = if admin { "amministratore" } else { "utente standard" };
         let profile_line = format!("{} {} · {}", self.profile.os_name, self.profile.display_version, status);
-        let scanning = matches!(self.busy, Busy::Scanning);
         let mut side_act = Act::None;
         Panel::new("sidebar", side).padding(16.0).show(ctx, |ui| {
             let tc = ui.surface.text_color();
@@ -1869,7 +2556,7 @@ impl App for TergoGui {
             let bottom = Rect { min: vec2(avail.min.x, (avail.max.y - 116.0).max(avail.min.y)), max: avail.max };
             ui.in_rect("side-bottom", bottom, |ui| {
                 ui.caption(&clip(&profile_line, 40));
-                ui.add_enabled(enabled, |ui| {
+                ui.add_enabled(enabled && !scanning, |ui| {
                     let label = if scanning { "Analisi…" } else { "Rianalizza" };
                     if ui.add(Button::new(label).icon(Icon::Search).width(ui.available_width())).clicked() {
                         side_act = Act::Rescan;
@@ -1889,8 +2576,10 @@ impl App for TergoGui {
         }
 
         // Barra d'azione flottante.
-        if let Some(s) = &self.scans {
-            let bar = action_bar(ctx, main, self.page, s, &self.sel, admin, enabled);
+        if self.page <= PAGE_QUARANTINE && (scanning || !self.scans.blank(self.page)) {
+            let cached = self.cached_at.as_deref();
+            let can_act = enabled && self.scans.ready(self.page);
+            let bar = action_bar(ctx, main, self.page, &self.scans, &self.sel, admin, can_act, scanning, cached);
             if !matches!(bar, Act::None) {
                 act = bar;
             }
@@ -1898,11 +2587,93 @@ impl App for TergoGui {
 
         self.handle(ctx, act);
         self.overlays(ctx);
+        self.save_prefs(ctx);
     }
 }
 
 impl TergoGui {
+    fn tour(&mut self, ctx: &mut Context) {
+        let was_open = self.tour_open;
+        let step = self.tour_step.min(TOUR.len() - 1);
+        let t = &TOUR[step];
+        let last = step + 1 == TOUR.len();
+        let (mut back, mut next) = (false, false);
+        let logo = self.logo;
+        modal(ctx, Id::new("tour"), &mut self.tour_open, 440.0, |ui| {
+            ui.align = Align::Center;
+            let badge = ui.allocate(vec2(56.0, 56.0));
+            match (t.icon, logo) {
+                (Some((icon, color)), _) => {
+                    let mut p = ui.painter();
+                    p.gradient(badge, 16.0, color.lerp(Color::WHITE, 0.16), color, vec2(0.0, 1.0));
+                    p.icon(badge.center(), 28.0, icon, Color::WHITE);
+                }
+                (None, Some(id)) => {
+                    ui.painter().image(badge, 14.0, id, Rect::from_min_size(vec2(0.0, 0.0), vec2(1.0, 1.0)), Color::WHITE);
+                }
+                (None, None) => {}
+            }
+            ui.space(2.0);
+            let tc = ui.surface.text_color();
+            let sc = ui.surface.secondary_color();
+            ui.styled_text(t.title, TextStyle::new(22.0).weight(Weight::Bold), tc);
+            let body = TextStyle::new(ui.ctx.theme.body_size).align(TextAlign::Center);
+            ui.styled_text(t.body, body, sc);
+            ui.space(6.0);
+            // Indicatore di avanzamento: il punto del passo attuale e' allungato.
+            let row = ui.allocate(vec2(ui.available_width(), 8.0));
+            let (dot, gap, wide) = (7.0, 7.0, 20.0);
+            let total = wide + dot * (TOUR.len() - 1) as f32 + gap * (TOUR.len() - 1) as f32;
+            let mut x = row.center().x - total * 0.5;
+            let accent = ui.ctx.theme.accent;
+            let mut p = ui.painter();
+            for i in 0..TOUR.len() {
+                let w = if i == step { wide } else { dot };
+                let r = Rect::from_min_size(vec2(x, row.center().y - dot * 0.5), vec2(w, dot));
+                p.fill(r, Corner::Capsule, if i == step { accent } else { sc.fade(0.45) });
+                x += w + gap;
+            }
+            ui.space(8.0);
+            ui.horizontal(|ui| {
+                let bw = (ui.available_width() - 10.0) / 2.0;
+                let left = if step == 0 { "Salta" } else { "Indietro" };
+                if ui.add(Button::new(left).width(bw)).clicked() {
+                    back = true;
+                }
+                let right = if last { "Inizia" } else { "Avanti" };
+                if ui.add(Button::new(right).prominent().width(bw)).clicked() {
+                    next = true;
+                }
+            });
+        });
+        let mut finish = was_open && !self.tour_open; // Esc
+        if back {
+            if step == 0 {
+                finish = true;
+            } else {
+                self.tour_step = step - 1;
+            }
+        }
+        if next {
+            if last {
+                finish = true;
+            } else {
+                self.tour_step = step + 1;
+            }
+        }
+        if finish {
+            self.tour_open = false;
+            self.tour_done = true;
+            self.page = PAGE_ALL;
+            ctx.request_relayout();
+        } else if self.tour_open && self.page != TOUR[self.tour_step].page {
+            self.page = TOUR[self.tour_step].page;
+            ctx.request_relayout();
+        }
+    }
+
     fn overlays(&mut self, ctx: &mut Context) {
+        self.tour(ctx);
         // Conferma.
         let mut go = false;
         let mut cancel = false;
@@ -1972,32 +2743,40 @@ impl TergoGui {
             modal(ctx, Id::new("outcome"), &mut self.outcome_open, 480.0, |ui| {
                 let tc = ui.surface.text_color();
                 ui.horizontal(|ui| {
-                    let (icon, color) = if o.failures == 0 {
-                        (Icon::Check, Color::GREEN)
+                    let (icon, color, title) = if o.failures == 0 {
+                        (Icon::Check, Color::GREEN, "Fatto")
                     } else {
-                        (Icon::Warning, Color::ORANGE)
+                        (Icon::Warning, Color::ORANGE, "Fatto, con qualche avviso")
                     };
                     let r = ui.allocate(vec2(30.0, 30.0));
                     ui.painter().icon(r.center(), 26.0, icon, color);
-                    ui.styled_text("Fatto", TextStyle::new(24.0).weight(Weight::Bold), tc);
+                    ui.styled_text(title, TextStyle::new(24.0).weight(Weight::Bold), tc);
                 });
-                ui.styled_text(
-                    &format!("{} liberati", human(o.freed)),
-                    TextStyle::new(32.0).weight(Weight::Bold),
-                    tc,
-                );
+                if o.freed > 0 || o.moved == 0 {
+                    ui.styled_text(
+                        &format!("{} liberati", human(o.freed)),
+                        TextStyle::new(32.0).weight(Weight::Bold),
+                        tc,
+                    );
+                }
                 if o.moved > 0 {
                     ui.secondary(&format!("{} spostati in quarantena (recuperabili)", human(o.moved)));
                 }
                 if o.failures > 0 {
-                    ui.secondary(&format!("{} problemi segnalati qui sotto", o.failures));
+                    ui.secondary(&format!("{} qui sotto", plural(o.failures, "problema segnalato", "problemi segnalati")));
                 }
                 ui.space(4.0);
-                ScrollArea::new().id("outcome-log").height(200.0).show(ui, |ui| {
+                if o.log.len() > 7 {
+                    ScrollArea::new().id("outcome-log").height(200.0).show(ui, |ui| {
+                        for line in &o.log {
+                            ui.caption(line);
+                        }
+                    });
+                } else {
                     for line in &o.log {
                         ui.caption(line);
                     }
-                });
+                }
                 ui.space(6.0);
                 if ui.add(Button::new("Chiudi").prominent().width(ui.available_width())).clicked() {
                     close = true;
@@ -2015,15 +2794,22 @@ impl TergoGui {
 /// headless) e salva le immagini BMP. Non esegue mai pulizie.
 fn capture(dir: &str) -> Result<(), String> {
     use rust_glass::headless::Headless;
-    let mut app = TergoGui::new(PAGE_ALL);
+    // Preferenze predefinite e nessun salvataggio: la cattura e' riproducibile.
+    let mut app = TergoGui::new(PAGE_ALL, Prefs::default(), false);
+    app.tour_open = false;
     if let Ok(theme) = std::env::var("TERGO_GUI_THEME") {
         app.dark = theme.eq_ignore_ascii_case("dark");
     }
     let scans = scan_everything(&app.params());
-    app.sel.reconcile(&scans, app.profile.admin);
-    app.scans = Some(scans);
+    app.sel.reconcile(&scans);
+    app.scans = scans;
     app.want_scan = false;
-    let (w, h) = (1120u32, 760u32);
+    app.space = Some(space::scan_space(app.profile.admin, app.profile.workers, 40, 1 << 20));
+    // `TERGO_GUI_SIZE=860x600` controlla anche finestre piu' piccole o piu' alte.
+    let (w, h) = std::env::var("TERGO_GUI_SIZE")
+        .ok()
+        .and_then(|v| v.split_once('x').and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?))))
+        .map_or((1120u32, 760u32), |(w, h): (u32, u32)| (w.clamp(860, 4096), h.clamp(600, 4096)));
     let mut hl = Headless::new(w, h, 1.0)?;
     app.setup(&mut hl.ctx);
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
@@ -2036,17 +2822,51 @@ fn capture(dir: &str) -> Result<(), String> {
     // Conferma del Tutto in uno.
     app.page = PAGE_ALL;
     let plan = {
-        let s = app.scans.as_ref().expect("analisi");
+        let s = &app.scans;
         plan_all(s, &app.sel, app.profile.admin)
     };
     if let Some(p) = pending_for("Eseguire la pulizia Tutto in uno?", plan, "Pulisci tutto") {
         app.pending = Some(p);
         app.confirm_open = true;
         hl.settle(&mut app, 3.0);
-        write_bmp(&dir.join("6-confirm.bmp"), w, h, &hl.pixels())?;
+        write_bmp(&dir.join("confirm.bmp"), w, h, &hl.pixels())?;
         app.confirm_open = false;
         hl.settle(&mut app, 3.0);
     }
+    // Tour iniziale, un'immagine per passo.
+    app.tour_open = true;
+    for i in 0..TOUR.len() {
+        app.tour_step = i;
+        hl.settle(&mut app, 3.0);
+        write_bmp(&dir.join(format!("tour-{}.bmp", i + 1)), w, h, &hl.pixels())?;
+    }
+    app.tour_open = false;
+    app.page = PAGE_ALL;
+    hl.settle(&mut app, 3.0);
+    // Riepilogo dimostrativo: nessuna operazione viene eseguita.
+    app.outcome = Some(Outcome {
+        log: vec!["Riga di esempio del riepilogo".into(), "Seconda riga: 1 file in uso saltato".into()],
+        freed: 0,
+        moved: 734 << 20,
+        failures: 1,
+        cleaned: false,
+    });
+    app.outcome_open = true;
+    hl.settle(&mut app, 3.0);
+    write_bmp(&dir.join("outcome.bmp"), w, h, &hl.pixels())?;
+    app.outcome_open = false;
+    hl.settle(&mut app, 3.0);
+    // Stati di lavoro (animati: `settle` si ferma comunque al tempo massimo).
+    app.busy = Busy::Running { index: 1, total: 3, label: "Pulizia sicura dei file" };
+    hl.settle(&mut app, 1.5);
+    write_bmp(&dir.join("progress.bmp"), w, h, &hl.pixels())?;
+    app.busy = Busy::Scanning;
+    app.scans.mark_old();
+    hl.settle(&mut app, 1.5);
+    write_bmp(&dir.join("rescan.bmp"), w, h, &hl.pixels())?;
+    app.scans = Scans::empty();
+    hl.settle(&mut app, 1.5);
+    write_bmp(&dir.join("loading.bmp"), w, h, &hl.pixels())?;
     Ok(())
 }
 
@@ -2091,5 +2911,168 @@ fn main() -> Result<(), String> {
         min_size: (860.0, 600.0),
         ..Default::default()
     };
-    run(options, TergoGui::new(page))
+    run(options, TergoGui::new(page, Prefs::load(), true))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selection_survives_restart() {
+        let mut sel = Sel::new(false);
+        sel.cats = [true; 6];
+        sel.clean_opts.dev_targets.fill(true);
+        for (_, value) in sel.flags() {
+            *value = true;
+        }
+        sel.appdata_off.insert(PathBuf::from(r"C:\x\App"));
+        sel.questionable.insert(PathBuf::from(r"C:\x\Dubbio"));
+        let mut p = Prefs::default();
+        sel.write_prefs(&mut p);
+
+        let mut again = Sel::new(false);
+        again.apply_prefs(&Prefs::parse(&p.to_text()));
+        assert_eq!(again.cats, [true; 6]);
+        assert!(again.clean_opts.dev_targets.iter().all(|on| *on));
+        assert!(again.flags().iter().all(|(_, value)| **value));
+        assert_eq!(again.appdata_off, sel.appdata_off);
+        assert!(again.questionable.is_empty(), "gli elementi in forse vanno riscelti");
+    }
+
+    fn quarantined(batch: &str) -> QuarantineItem {
+        QuarantineItem {
+            batch: batch.into(),
+            rel_dir: "x".into(),
+            kind: "Local".into(),
+            source: PathBuf::from(r"C:\x"),
+            bytes: 1,
+            files: 1,
+        }
+    }
+
+    #[test]
+    fn quarantine_expires_after_thirty_days() {
+        let day = history::day_of("20261222").unwrap();
+        let items = ["batch-20261122-235959", "batch-20261123-000000", "batch-senzadata", "altro"].map(quarantined);
+        let old: Vec<_> = expired_items(&items, day).into_iter().map(|i| i.batch).collect();
+        assert_eq!(old, ["batch-20261122-235959"]);
+    }
+
+    #[test]
+    fn pages_become_ready_one_at_a_time() {
+        let mut s = Scans::empty();
+        assert!(s.blank(PAGE_ALL) && s.blank(PAGE_WINDOWS));
+        assert!(!s.blank(PAGE_SPACE) && !s.blank(PAGE_HISTORY), "indipendenti dall'analisi");
+        s.apply(PartData::Windows(WinInfo::default()));
+        assert!(s.ready(PAGE_WINDOWS) && !s.blank(PAGE_ALL));
+        assert!(!s.ready(PAGE_CLEAN) && !s.ready(PAGE_ALL), "Tutto in uno aspetta tutte le parti");
+        s.apply(PartData::Clean(Box::new(empty_report())));
+        s.apply(PartData::Sessions(SessionScan::default()));
+        s.apply(PartData::AppData(OrphanReport::default()));
+        s.apply(PartData::Quarantine(vec![]));
+        assert!(s.ready(PAGE_ALL));
+        s.mark_old();
+        assert!((PAGE_ALL..=PAGE_QUARANTINE).all(|p| !s.ready(p) && !s.blank(p)));
+    }
+
+    #[test]
+    fn batch_date_is_readable() {
+        assert_eq!(batch_date("batch-20261215-183049"), "15/12/2026");
+        assert_eq!(batch_date("altro"), "altro");
+    }
+
+    /// Clic veri sulla GUI headless: salta il tour, spegne un gruppo, riapre l'app.
+    /// Richiede una GPU: `cargo test --features gui --bin tergo-gui -- --ignored`.
+    #[test]
+    #[ignore = "richiede una GPU"]
+    fn clicks_are_remembered_after_reopening() {
+        use rust_glass::{headless::Headless, input::Event};
+        let dir = std::env::temp_dir().join(format!("tergo-gui-prefs-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("Roaming")).unwrap();
+        // Cartelle finte: nessun dato reale letto o scritto in AppData.
+        std::env::set_var("LOCALAPPDATA", &dir);
+        std::env::set_var("APPDATA", dir.join("Roaming"));
+        std::env::set_var("USERPROFILE", &dir);
+
+        let open = || {
+            let mut app = TergoGui::new(PAGE_ALL, Prefs::load(), true);
+            app.scans = scan_everything(&app.params());
+            app.want_scan = false;
+            let mut hl = Headless::new(1120, 760, 1.0).unwrap();
+            app.setup(&mut hl.ctx);
+            hl.settle(&mut app, 3.0);
+            (app, hl)
+        };
+        let click = |app: &mut TergoGui, hl: &mut Headless, x: f32, y: f32| {
+            for e in [Event::PointerMoved(vec2(x, y)), Event::PointerDown, Event::PointerUp] {
+                hl.step(app, 0.05, &[e]);
+            }
+            hl.settle(app, 3.0);
+        };
+
+        let (mut app, mut hl) = open();
+        assert!(app.tour_open, "primo avvio: tour visibile");
+        for (step, t) in TOUR.iter().enumerate().skip(1) {
+            click(&mut app, &mut hl, 665.0, 480.0); // Avanti
+            assert_eq!((app.tour_step, app.page), (step, t.page));
+        }
+        click(&mut app, &mut hl, 665.0, 480.0); // Inizia
+        assert!(!app.tour_open && app.tour_done);
+        app.page = PAGE_CLEAN;
+        hl.settle(&mut app, 3.0);
+        assert!(app.sel.cats[0]);
+        click(&mut app, &mut hl, 1020.0, 232.0); // File temporanei utente
+        assert!(!app.sel.cats[0], "l'interruttore risponde al clic");
+        drop((app, hl));
+
+        let (app, hl) = open();
+        assert!(!app.tour_open, "il tour non si ripresenta");
+        assert!(!app.sel.cats[0], "la scelta e' ricordata");
+        assert!(app.sel.cats[1], "le altre restano invariate");
+        drop((app, hl));
+
+        // Pulizia vera nella cartella finta: storico, base e cache dell'analisi.
+        let wait = |app: &mut TergoGui, hl: &mut Headless| {
+            for _ in 0..600 {
+                hl.step(app, 0.05, &[]);
+                if app.idle() && !app.want_scan {
+                    return;
+                }
+                thread::sleep(std::time::Duration::from_millis(50));
+            }
+            panic!("analisi non terminata");
+        };
+        let mut app = TergoGui::new(PAGE_HISTORY, Prefs::load(), true);
+        let mut hl = Headless::new(1120, 760, 1.0).unwrap();
+        app.setup(&mut hl.ctx);
+        assert!(app.cached_at.is_none(), "nessuna cache al primo giro");
+        wait(&mut app, &mut hl);
+        assert!(app.scans.ready(PAGE_ALL));
+        std::fs::create_dir_all(dir.join("CrashDumps")).unwrap();
+        let dump = dir.join("CrashDumps").join("x.dmp");
+        std::fs::write(&dump, vec![0u8; 4096]).unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(60 * 86_400);
+        {
+            use std::os::windows::fs::FileTimesExt;
+            let times = std::fs::FileTimes::new().set_created(old).set_modified(old);
+            std::fs::OpenOptions::new().write(true).open(&dump).unwrap().set_times(times).unwrap();
+        }
+        let mut cats = [false; 6];
+        cats[Cat::Dumps.idx()] = true;
+        app.start_steps(&hl.ctx, vec![Step::Clean { cats, opts: CleanOptions::default() }]);
+        wait(&mut app, &mut hl);
+        assert!(!dump.exists());
+        assert!(app.outcome_open && app.history.freed(today()).0 == 4096);
+        assert_eq!(History::load().freed(today()), (4096, 4096), "storico su disco");
+        app.handle(&mut hl.ctx, Act::Snooze);
+        hl.step(&mut app, 0.05, &[]);
+        drop((app, hl));
+
+        let app = TergoGui::new(PAGE_ALL, Prefs::load(), true);
+        assert!(app.cached_at.is_some() && !app.scans.blank(PAGE_CLEAN), "riapertura: dati subito visibili");
+        assert!(!app.scans.ready(PAGE_CLEAN), "ma non utilizzabili per agire");
+        assert_eq!(app.snooze_until, today() + QUARANTINE_DAYS);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

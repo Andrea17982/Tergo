@@ -51,17 +51,23 @@ Opzioni principali: `--all` (solo con `--clean`), `--only LISTA`, `--dev-extra L
 ```powershell
 # Richiede rustc >= 1.90 (rust-glass 0.4, edition 2024)
 cargo build --profile gui --features gui --bin tergo-gui
-.\target\gui\tergo-gui.exe                              # tab: all | clean | windows | sessions | appdata | quarantine
+.\target\gui\tergo-gui.exe                              # tab: all | clean | windows | sessions | appdata | quarantine | space | history
 ```
 
-La GUI usa [rust-glass](https://github.com/MasterKPG/rust-glass) 0.4 e segue il tema di Windows. Le sei schede sono:
+La GUI usa [rust-glass](https://github.com/MasterKPG/rust-glass) 0.4 e segue il tema di Windows. Le otto schede sono:
 
 - **Tutto in uno** (predefinita): mostra lo spazio stimato e i cinque gruppi (Pulizia sicura, Windows, Sessioni AI, Residui AppData, Svuota quarantena), ognuno con interruttore e link **Modifica** alla sua scheda. Il pulsante **Pulisci tutto** esegue in un colpo solo tutto ciò che è selezionato, dopo una sola conferma con l'elenco delle azioni: prima le quarantene reversibili, poi pulizie, strumenti Windows e Cestino, per ultima l'eventuale eliminazione definitiva dalla quarantena. Di default sono incluse solo voci sicure o reversibili.
 - **Pulizia sicura**: soglia d'età, categorie, sottovoci `devcache` + toggle `readonly`, "perché alcuni file restano".
 - **Windows**: Sensore memoria e Archiviazione, Pulizia disco (`cleanmgr /d`, `/sageset:1`, `/sagerun:1`, `/autoclean`), shader cache GPU, dump sistema, Delivery Optimization, DISM, Docker, Cestino.
-- **Sessioni AI**, **Residui AppData** (con "in forse", shim orfani e cartelle protette) e **Quarantena** (ripristino o eliminazione selettiva).
+- **Sessioni AI**, **Residui AppData** (con "in forse", shim orfani e cartelle protette) e **Quarantena** (ripristino o eliminazione selettiva). Dopo 30 giorni Tergo propone di eliminare gli elementi in quarantena: serve sempre la conferma e si può rimandare di altri 30 giorni.
+- **Cosa occupa spazio**: le 40 cartelle più pesanti (almeno 50 MB) di profilo, AppData, programmi e Windows, con il motivo per cui Tergo le gestisce o non le tocca. Legge solo le dimensioni e non elimina nulla.
+- **Storico**: spazio liberato in totale e negli ultimi 30 giorni, ultime pulizie e cache che ricrescono più in fretta dopo l'ultima Pulizia sicura. Riguarda solo le pulizie fatte dalla GUI.
 
 Ogni scheda ha anche il proprio pulsante nella barra flottante in basso; analisi e pulizie girano in background con avanzamento passo per passo e riepilogo finale. Le voci che richiedono l'amministratore si sbloccano con **Riavvia come admin (UAC)**.
+
+Ogni scheda si riempie appena la sua analisi finisce e si può usare subito; **Tutto in uno** aspetta che siano pronte tutte. All'apertura compaiono i dati dell'ultima analisi (`%LOCALAPPDATA%\Tergo\ultima-analisi.tsv`), ma i pulsanti si attivano solo con quelli nuovi. Lo storico è in `%LOCALAPPDATA%\Tergo\storico.tsv`.
+
+Al primo avvio un tour in sei passi presenta le schede; si salta con **Salta** o `Esc`. La GUI ricorda interruttori, soglia d'età e residui esclusi in `%LOCALAPPDATA%\Tergo\preferenze-gui.txt`. Gli elementi "in forse" e quelli da eliminare dalla quarantena vanno invece scelti ogni volta. In fondo a **Tutto in uno** trovi **Ripristina predefinite** e **Rivedi il tour**. La conferma prima di ogni pulizia resta sempre obbligatoria.
 
 ---
 
@@ -112,10 +118,14 @@ src/
   diskcleanup.rs  cleanmgr, DISM (mai /ResetBase), DO, Docker, shader, dump sistema
   orphans.rs      prove incrociate AppData, voci "in forse", quarantena con manifest
   sessions.rs     filtri sessioni AI, quarantena file, API OpenCode, DB Lumen
+  space.rs        cartelle più pesanti, in sola lettura
   sqlite.rs       wrapper dinamico su winsqlite3.dll (no dipendenze C)
   win.rs          FFI Win32 (delete_file_safe, registro, processi, UAC, Cestino)
   ui.rs           menu console e runner CLI (--scan, --clean, --full, --sessions)
   gui/main.rs     UI nativa GPU rust-glass + Tutto in uno (solo con --features gui)
+  gui/prefs.rs    preferenze della GUI (chiave=valore, scrittura atomica)
+  gui/cache.rs    ultima analisi, solo da mostrare all'apertura
+  gui/history.rs  storico delle pulizie e ricrescita delle cache
 
 tests/
   e2e.ps1         categorie cache/temp in sandbox isolata
@@ -136,9 +146,11 @@ tests/
 ## Test e portabilità
 
 ```powershell
-cargo test                                         # 29 unit test
+cargo test                                         # 30 unit test
 cargo clippy --all-targets -- -D warnings
 cargo clippy --features gui --bin tergo-gui -- -D warnings
+cargo test --features gui --bin tergo-gui          # 8 unit test della GUI
+cargo test --features gui --bin tergo-gui -- --ignored   # clic, preferenze, storico e cache (richiede GPU)
 pwsh -NoProfile -File .\tests\e2e.ps1
 pwsh -NoProfile -File .\tests\e2e-orphans.ps1
 pwsh -NoProfile -File .\tests\e2e-full.ps1
