@@ -1,31 +1,20 @@
-# ![Tergo · Windows](assets/hero.svg)
+<div align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/readme/title-dark.svg">
+    <img src="docs/readme/title.svg" width="880" alt="Tergo">
+  </picture>
+  <p><a href="https://github.com/Andrea17982/Tergo/releases/latest">Download for Windows</a> · <a href="GUIDA.md">Guide (IT)</a> · <a href="README.it.md">Italiano</a></p>
+</div>
 
-Tergo cerca file temporanei, cache e residui di app disinstallate su Windows. Prima di scegliere cosa eliminare, puoi vedere quanto spazio recupereresti e perché alcuni file restano sul disco.
+**Tergo** shows how much disk space Windows caches and temporary files take up. It also explains why it skipped a file, for example if it was created recently or is still in use.
 
-## Prima scansione
+### First scan
 
-Apri **Tutto in uno** in `tergo-gui.exe` oppure esegui questi comandi in PowerShell dalla cartella di `tergo.exe`. Entrambi leggono i file senza modificarli.
+Open **Tutto in uno** in `tergo-gui.exe` or run these read-only commands in PowerShell from the folder containing `tergo.exe`.
 
 ```powershell
 .\tergo.exe --scan
 .\tergo.exe --explain
 ```
 
-La soglia predefinita per cache e file temporanei è di **sette giorni**. Tergo controlla sia la data di creazione sia quella dell’ultima modifica. Salta i file in uso e i collegamenti simbolici.
-
-## Cosa puoi recuperare
-
-Puoi ripristinare i residui di AppData dalla **Quarantena**. Lo spazio si libera quando la svuoti. La pulizia delle cache e l’eliminazione delle sessioni di OpenCode e Lumen sono definitive.
-
-## Compilazione
-
-Servono Rust MSVC e Windows SDK. Per l’interfaccia grafica occorre Rust 1.90 o successivo.
-
-```powershell
-cargo build --release
-cargo build --profile gui --features gui --bin tergo-gui
-```
-
-Trovi i due eseguibili in `target\release` e `target\gui`. Il progetto usa `target-cpu=native`. Per usare Tergo su un altro PC, ricompilalo su quella macchina.
-
-[Comandi e opzioni](GUIDA.md#avvio-rapido) · [Controlli di sicurezza](GUIDA.md#controlli-prima-della-pulizia) · [Test](GUIDA.md#test-e-portabilità)
+By default, Tergo skips caches and temporary files less than seven days old. You can restore leftover AppData folders from quarantine until you empty it. **Clearing caches and deleting OpenCode or Lumen sessions is permanent.**

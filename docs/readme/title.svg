@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="156" viewBox="0 0 880 156" role="img" aria-label="Tergo">
+  <style>
+    .trace {stroke-dasharray:1; animation:draw 1.15s ease-out both}
+    @keyframes draw {from {stroke-dashoffset:1} to {stroke-dashoffset:0}}
+    @media (prefers-reduced-motion: reduce) {.trace {animation:none}}
+  </style>
+  <g transform="translate(440 31)" stroke="#388bc0" stroke-width="5" stroke-linecap="round" stroke-linejoin="round" fill="none">
+    <path d="M-20 -9H20M-14 0H9M-8 9H-2" opacity=".18"/>
+    <path class="trace" pathLength="1" d="M-20 -9H20M-14 0H9M-8 9H-2"/>
+  </g>
+  <text x="440" y="115" text-anchor="middle" fill="#2a2621" font-family="Georgia, 'Times New Roman', serif" font-size="68" letter-spacing="-2">Tergo</text>
+  <path d="M330 136H550" stroke="#388bc0" opacity=".4"/>
+</svg>

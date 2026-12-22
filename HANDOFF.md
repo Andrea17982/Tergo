@@ -72,3 +72,7 @@ Il README raccoglie i primi comandi. `GUIDA.md` contiene le opzioni, le regole d
 - Modifiche effettuate (file toccati e comportamento)
 - Verifiche eseguite (comandi e risultati reali)
 - Prossimi passi aperti
+
+## Documentazione GitHub · 22 dicembre 2026
+
+README bilingue con prima scansione in sola lettura e collegamento a GUIDA.md. Titoli in docs/readme per tema chiaro e scuro.
