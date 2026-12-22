@@ -75,4 +75,4 @@ Il README raccoglie i primi comandi. `GUIDA.md` contiene le opzioni, le regole d
 
 ## Documentazione GitHub · 22 dicembre 2026
 
-README bilingue con prima scansione in sola lettura e collegamento a GUIDA.md. Titoli in docs/readme per tema chiaro e scuro.
+README bilingue con prima scansione, quarantena e collegamenti alla guida. Entrambe le versioni usano assets/hero.svg con l’icona Spazio di assets/tergo.svg.
