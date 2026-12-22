@@ -4,7 +4,7 @@ Leggi `HANDOFF.md` all'avvio di ogni nuova sessione per lo stato aggiornato del 
 
 ## Panoramica
 
-**Tergo 1.6.0** (`tergo`, `publish = false`, Rust edition 2021) e' un pulitore Windows minimale e prudente, scritto in italiano (documentazione, CLI, UI e commenti sono in italiano: mantieni questa convenzione).
+**Tergo 1.7.0** (`tergo`, `publish = false`, Rust edition 2021) e' un pulitore Windows minimale e prudente, scritto in italiano (documentazione, CLI, UI e commenti sono in italiano: mantieni questa convenzione).
 
 - Binario console principale: `tergo.exe` (senza dipendenze esterne, solo DLL di sistema Windows + `winsqlite3.dll` caricata dinamicamente quando serve, CRT statico, nessuna rete).
 - Binario GUI opzionale: `tergo-gui.exe` (UI nativa GPU con `rust-glass` 0.4 su wgpu, abilitata solo con `--features gui`). Non aggiungere mai dipendenze GUI al target default `tergo`.
@@ -12,20 +12,24 @@ Leggi `HANDOFF.md` all'avvio di ogni nuova sessione per lo stato aggiornato del 
 
 ## Architettura (`src/`)
 
-- `src/lib.rs`: esporta i moduli condivisi (`cleaner`, `diskcleanup`, `orphans`, `sessions`, `sqlite`, `ui`, `win`).
+- `src/lib.rs`: esporta i moduli condivisi (`cleaner`, `diskcleanup`, `orphans`, `sessions`, `space`, `sqlite`, `ui`, `win`).
 - `src/main.rs`: parsing CLI (`--scan`, `--explain`, `--windows`, `--cleanmgr`, `--storage-sense`, `--clean`, `--quarantine-orphans`, `--quarantine-shims`, `--quarantine-questionable`, `--sessions`, `--full`, `--elevate`, `--age-hours`, `--only`, `--all`, `--dev-extra`, `--dev-all`, `--include-readonly`, `--recent-questionable`, `--yes`, `--help`, `--version`) e orchestrazione.
 - `src/cleaner.rs`: regole cache/temp (`temp` + `SquirrelTemp`, `updater`, `dumps` + `CrashReportClient`, `browser` Chromium/Opera/Arc/Gecko/WebView2, `devcache` modulare con 14 `DevTarget` e `unlock_readonly_devcache` opt-in, `prefetch`), `scan_all` / `scan_all_with_opts`, `clean_cats` / `clean_cats_with_opts`, `scan_extra`, `clean_extra`.
 - `src/diskcleanup.rs`: integrazione Pulizia disco di Windows (`cleanmgr.exe /d`, `/sageset:N`, `/sagerun:N`, `/autoclean`, lettura `StateFlagsNNNN`), apertura Impostazioni Sensore memoria/Archiviazione (`ms-settings:storagepolicies`, `ms-settings:storagesense`), shader cache GPU, dump sistema/WER, `Dism.exe` (`AnalyzeComponentStore` / `StartComponentCleanup`, **mai** `/ResetBase`), `Delete-DeliveryOptimizationCache`, `docker system prune --force` (mai `-a` o `--volumes`), stato Storage Sense.
 - `src/orphans.rs`: rilevamento conservativo residui AppData tramite prove incrociate (inclusi Android Studio e IDE JetBrains via `product-info.json`), motivazione esatta per ogni cartella esclusa (`skipped`), shim `.cmd/.bat` orfani con controllo unita' montata, esclusioni locali da `%LOCALAPPDATA%\Tergo\esclusioni.txt` e quarantena reversibile con manifest (`quarantine_items`, `quarantine_shims`, `quarantine_external`, `list_quarantine`, `restore_items`, `purge_items`).
 - `src/sessions.rs`: pulizia facoltativa delle sessioni AI concluse (Claude Code, Codex, OpenCode via API ufficiale, Lumen su DB a app chiusa; Antigravity CLI e Copilot solo segnalazione). Espone `scan_sessions` e `clean_selected`.
+- `src/space.rs`: `scan_space`, cartelle piu' pesanti in sola lettura (solo metadati, niente reparse point o file cloud) con spiegazione basata su `cleaner::managed_roots`. Non deve mai eliminare nulla.
 - `src/sqlite.rs`: wrapper dinamico su `winsqlite3.dll` (sola lettura per DB sessioni, scrittura solo Lumen).
 - `src/win.rs`: FFI Win32 (file/reparse/handle deletion, registro uninstall, processi/PID, drive fissi, UAC, Cestino, profilo macchina, `worker_count`). Ogni processo esterno va avviato con `win::command` (mai `Command::new` diretto): senza console imposta `CREATE_NO_WINDOW`, cosi' la GUI non fa lampeggiare terminali.
 - `src/ui.rs`: menu interattivo console (`1`–`6`, `S`/`T`/`N`, `I`, `D`, `X`, `G`, `R`, `P`, `L` con `D`/`H`, `A`, `K`, `F`, `W` con `1`–`9`/`A`/`S`/`M`, `E`, `Q`) e runner CLI.
-- `src/gui/main.rs`: UI nativa GPU rust-glass (pagine `all` "Tutto in uno", `clean`, `windows`, `sessions`, `appdata`, `quarantine`; ogni pagina produce un piano di `Step` e il Tutto in uno li unisce in un solo lancio con una conferma; soglie eta', sottovoci `devcache` e readonly opt-in, diagnostica escluse, "in forse" e shim orfani, quarantena selettiva, UAC; thread di lavoro con `mpsc` + `Waker`, ricontrollo con analisi fresca prima di ogni quarantena). `TERGO_GUI_CAPTURE=<cartella>` (opzionale `TERGO_GUI_THEME=dark|light`) salva le schermate BMP senza finestra, in sola lettura.
+- `src/gui/main.rs`: UI nativa GPU rust-glass (pagine `all` "Tutto in uno", `clean`, `windows`, `sessions`, `appdata`, `quarantine`, `space`, `history`; ogni pagina produce un piano di `Step` e il Tutto in uno li unisce in un solo lancio con una conferma; soglie eta', sottovoci `devcache` e readonly opt-in, diagnostica escluse, "in forse" e shim orfani, quarantena selettiva, UAC; thread di lavoro con `mpsc` + `Waker`, ricontrollo con analisi fresca prima di ogni quarantena). `TERGO_GUI_CAPTURE=<cartella>` (opzionale `TERGO_GUI_THEME=dark|light`) salva le schermate BMP senza finestra, in sola lettura (`TERGO_GUI_SIZE=LxA` per altre dimensioni). Tour iniziale in `TOUR`.
+- `src/gui/prefs.rs`: preferenze GUI in `%LOCALAPPDATA%\Tergo\preferenze-gui.txt`, salvate a ogni cambiamento. Mai ricordare elementi "in forse" o selezioni da eliminare dalla quarantena.
+- Analisi GUI a parti (`Scans::parts`: `Missing`/`Old`/`Fresh`): si agisce solo se `Scans::ready(pagina)`, mai su dati vecchi o letti dalla cache.
+- `src/gui/cache.rs`: ultima analisi in `ultima-analisi.tsv`, sempre `Part::Old`. `src/gui/history.rs`: `storico.tsv` in sola aggiunta. La scadenza della quarantena (`QUARANTINE_DAYS` = 30) e' solo una proposta con conferma.
 
 ## Test (`tests/`)
 
-- Unit test Rust: 29 `#[test]` distribuiti in `src/`.
+- Unit test Rust: 30 `#[test]` nella libreria, piu' 8 nella GUI (`--features gui`) e 1 `#[ignore]` che simula i clic e richiede una GPU.
 - Script E2E PowerShell isolati (finti `USERPROFILE`/`APPDATA`/`LOCALAPPDATA`, nessun dato reale toccato):
   - `tests/e2e.ps1` (categorie cache/temp)
   - `tests/e2e-orphans.ps1` (residui AppData e ciclo quarantena/ripristino/eliminazione)

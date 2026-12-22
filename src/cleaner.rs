@@ -1717,6 +1717,13 @@ pub fn clean_extra(roots: &[ExtraRoot], age_hours: u64, workers: usize) -> Extra
     }
 }
 
+/// Radici che la pulizia sicura puo' toccare adesso (comprese le devcache extra):
+/// serve a spiegare all'utente chi gestisce una cartella, non a pulire.
+pub fn managed_roots(admin: bool) -> Vec<(Cat, PathBuf)> {
+    let opts = CleanOptions { dev_targets: all_dev_selection(), ..CleanOptions::default() };
+    collect_prep(admin, &opts).roots.into_iter().map(|r| (r.cat, r.path)).collect()
+}
+
 /// Analisi completa, in sola lettura, di tutte le categorie con opzioni devcache.
 pub fn scan_all_with_opts(
     admin: bool,
