@@ -83,7 +83,7 @@ fn encode(s: &Scans, p: &Params, stamp: &str) -> String {
 fn decode(text: &str, p: &Params) -> Option<(Scans, String)> {
     let mut lines = text.lines();
     let stamp = lines.next()?.strip_prefix(&key(p))?.strip_prefix('\t')?.to_string();
-    history::day_of(&stamp)?;
+    history::seconds_of(&stamp)?;
     let mut s = Scans::empty();
     let mut complete = false;
     for line in lines {
@@ -152,11 +152,18 @@ fn decode(text: &str, p: &Params) -> Option<(Scans, String)> {
     complete.then_some((s, stamp))
 }
 
+/// Cio' che l'app ritrova alla riapertura.
+#[cfg(test)]
+pub fn reopened(s: &Scans) -> Scans {
+    let p = tests::params(168);
+    decode(&encode(s, &p, "20261222-101500"), &p).expect("cache valida").0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn params(age_hours: u64) -> Params {
+    pub fn params(age_hours: u64) -> Params {
         Params {
             admin: false,
             age_hours,

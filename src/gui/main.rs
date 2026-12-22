@@ -172,9 +172,8 @@ fn plural(n: usize, one: &str, many: &str) -> String {
 
 /// `batch-20261215-183049` -> `15/12/2026`; altrimenti il nome del lotto.
 fn batch_date(batch: &str) -> String {
-    let digits = batch.strip_prefix("batch-").and_then(|r| r.get(..8));
-    match digits {
-        Some(d) if d.bytes().all(|b| b.is_ascii_digit()) => {
+    match batch.strip_prefix("batch-") {
+        Some(d) if history::seconds_of(d).is_some() => {
             format!("{}/{}/{}", &d[6..8], &d[4..6], &d[..4])
         }
         _ => batch.to_string(),
@@ -799,6 +798,7 @@ enum Msg {
     Done(Box<Outcome>),
 }
 
+#[derive(Default)]
 struct Outcome {
     log: Vec<String>,
     freed: u64,
@@ -806,17 +806,38 @@ struct Outcome {
     failures: usize,
     /// E' stata eseguita la pulizia sicura: serve una nuova base per lo storico.
     cleaned: bool,
+    /// Operazioni riuscite, per lo storico: con e senza byte noti.
+    measured: Vec<&'static str>,
+    unmeasured: Vec<&'static str>,
 }
 
 /// Registro del lavoro: righe per il riepilogo e conteggio dei problemi.
+#[derive(Default)]
 struct Log {
     lines: Vec<String>,
     failures: usize,
+    measured: Vec<&'static str>,
+    unmeasured: Vec<&'static str>,
 }
 
 impl Log {
     fn ok(&mut self, line: String) {
         self.lines.push(line);
+    }
+    /// Annota per lo storico un'operazione che ha avuto effetto.
+    fn did(&mut self, happened: bool, label: &'static str) {
+        if happened {
+            self.measured.push(label);
+        }
+    }
+    /// Esito di uno strumento esterno, che non dice quanto ha liberato.
+    fn tool(&mut self, label: &'static str, code: i32, ok: bool) {
+        if ok {
+            self.ok(format!("{label}: terminato (codice {code})"));
+            self.unmeasured.push(label);
+        } else {
+            self.fail(label, format!("terminato con codice {code}"));
+        }
     }
     fn fail(&mut self, label: &str, text: String) {
         self.failures += 1;
@@ -834,7 +855,7 @@ fn send(tx: &Sender<Msg>, waker: &Option<Waker>, msg: Msg) {
 fn run_steps(steps: Vec<Step>, p: Params, tx: Sender<Msg>, waker: Option<Waker>) {
     let total = steps.len();
     let cleaned = steps.iter().any(|s| matches!(s, Step::Clean { .. }));
-    let mut log = Log { lines: Vec::new(), failures: 0 };
+    let mut log = Log::default();
     let (mut freed, mut moved) = (0u64, 0u64);
     for (index, step) in steps.into_iter().enumerate() {
         let label = step.label();
@@ -845,6 +866,7 @@ fn run_steps(steps: Vec<Step>, p: Params, tx: Sender<Msg>, waker: Option<Waker>)
                 let r = sessions::clean_selected(&fresh, &keys);
                 if let Some(q) = &r.quarantine {
                     moved += q.moved_bytes;
+                    log.did(!q.moved.is_empty(), label);
                     log.ok(format!(
                         "Sessioni in quarantena: {} ({})",
                         q.moved.len(),
@@ -868,6 +890,9 @@ fn run_steps(steps: Vec<Step>, p: Params, tx: Sender<Msg>, waker: Option<Waker>)
                     ));
                     log.failures += r.lumen_failed;
                 }
+                if r.opencode_deleted + r.lumen_deleted > 0 {
+                    log.unmeasured.push("Sessioni AI rimosse dai database");
+                }
                 if r.skipped > 0 {
                     log.ok(format!("Sessioni non più idonee al ricontrollo: {}", r.skipped));
                 }
@@ -883,6 +908,7 @@ fn run_steps(steps: Vec<Step>, p: Params, tx: Sender<Msg>, waker: Option<Waker>)
                     .collect();
                 let r = orphans::quarantine_items(&chosen);
                 moved += r.moved_bytes;
+                log.did(!r.moved.is_empty(), label);
                 log.ok(format!(
                     "Residui AppData in quarantena: {} di {} ({})",
                     r.moved.len(),
@@ -903,6 +929,7 @@ fn run_steps(steps: Vec<Step>, p: Params, tx: Sender<Msg>, waker: Option<Waker>)
                     .collect();
                 let r = orphans::quarantine_items(&chosen);
                 moved += r.moved_bytes;
+                log.did(!r.moved.is_empty(), label);
                 log.ok(format!(
                     "'In forse' in quarantena: {} di {} ({})",
                     r.moved.len(),
@@ -916,7 +943,9 @@ fn run_steps(steps: Vec<Step>, p: Params, tx: Sender<Msg>, waker: Option<Waker>)
             Step::Shims => {
                 let fresh = orphans::scan_orphans_with_opts(p.age_hours, p.workers, &p.orphan_opts);
                 let r = orphans::quarantine_shims(&fresh.orphan_shims);
-                log.ok(format!("Shim orfani in quarantena: {}", r.moved.len()));
+                moved += r.moved_bytes;
+                log.did(!r.moved.is_empty(), label);
+                log.ok(format!("Shim orfani in quarantena: {} ({})", r.moved.len(), human(r.moved_bytes)));
                 for (what, why) in r.failed.iter().take(3) {
                     log.fail(label, format!("{what}: {why}"));
                 }
@@ -925,6 +954,7 @@ fn run_steps(steps: Vec<Step>, p: Params, tx: Sender<Msg>, waker: Option<Waker>)
                 let r = cleaner::clean_cats_with_opts(&cats, p.admin, p.age_hours, p.workers, &opts);
                 let t = cleaner::clean_totals(&r.cats, &cats);
                 freed += t.deleted_bytes;
+                log.did(t.deleted_files + t.deleted_dirs > 0, label);
                 log.ok(format!(
                     "Pulizia sicura: {} eliminati in {} file; saltati {} in uso, {} in sola lettura",
                     human(t.deleted_bytes),
@@ -944,6 +974,7 @@ fn run_steps(steps: Vec<Step>, p: Params, tx: Sender<Msg>, waker: Option<Waker>)
                     diskcleanup::clean_system(p.age_hours, p.workers)
                 };
                 freed += r.bytes;
+                log.did(r.files > 0, label);
                 log.ok(format!(
                     "{label}: {} eliminati in {} file",
                     human(r.bytes),
@@ -958,39 +989,46 @@ fn run_steps(steps: Vec<Step>, p: Params, tx: Sender<Msg>, waker: Option<Waker>)
                 match win::empty_recycle_bin() {
                     Ok(()) => {
                         freed += before.bytes;
+                        log.did(before.items > 0, label);
                         log.ok(format!("Cestino svuotato: {}", human(before.bytes)));
                     }
                     Err(hr) => log.fail(label, format!("non riuscito (HRESULT 0x{hr:08X})")),
                 }
             }
-            Step::SageRun
-            | Step::AutoClean
-            | Step::DeliveryOpt
-            | Step::Docker
-            | Step::CleanmgrGui
-            | Step::SageSet => {
+            Step::CleanmgrGui | Step::SageSet => {
+                // Finestre di Windows: Tergo non sa cosa e' stato scelto, quindi non
+                // le conta tra le pulizie.
+                let r = if matches!(step, Step::CleanmgrGui) {
+                    diskcleanup::launch_cleanmgr()
+                } else {
+                    diskcleanup::launch_cleanmgr_sageset(1)
+                };
+                match r {
+                    Ok(code) => log.ok(format!("{label}: finestra chiusa (codice {code})")),
+                    Err(e) => log.fail(label, e),
+                }
+            }
+            Step::SageRun | Step::AutoClean | Step::DeliveryOpt | Step::Docker => {
                 let r = match step {
                     Step::SageRun => diskcleanup::launch_cleanmgr_sagerun(1),
                     Step::AutoClean => diskcleanup::launch_cleanmgr_autoclean(),
                     Step::DeliveryOpt => diskcleanup::clean_delivery_optimization(),
-                    Step::Docker => diskcleanup::docker_system_prune(),
-                    Step::CleanmgrGui => diskcleanup::launch_cleanmgr(),
-                    _ => diskcleanup::launch_cleanmgr_sageset(1),
+                    _ => diskcleanup::docker_system_prune(),
                 };
                 match r {
-                    Ok(code) => log.ok(format!("{label}: terminato (codice {code})")),
+                    Ok(code) => log.tool(label, code, code == 0),
                     Err(e) => log.fail(label, e),
                 }
             }
-            Step::Dism => match diskcleanup::dism_analyze().and_then(|a| {
-                diskcleanup::dism_start_cleanup().map(|c| (a, c))
-            }) {
-                Ok((a, c)) => log.ok(format!("DISM: analisi codice {a}, pulizia codice {c}")),
+            Step::Dism => match diskcleanup::dism_analyze().and_then(|_| diskcleanup::dism_start_cleanup()) {
+                // 3010: riuscita, serve un riavvio.
+                Ok(code) => log.tool(label, code, matches!(code, 0 | 3010)),
                 Err(e) => log.fail(label, e),
             },
             Step::Purge(items) => {
                 let r = orphans::purge_items(&items);
                 freed += r.bytes;
+                log.did(r.bytes > 0 || !r.done.is_empty(), label);
                 log.ok(format!(
                     "Quarantena: {} eliminati definitivamente ({})",
                     r.done.len(),
@@ -1014,7 +1052,15 @@ fn run_steps(steps: Vec<Step>, p: Params, tx: Sender<Msg>, waker: Option<Waker>)
         }
     }
     // L'analisi aggiornata parte subito dopo, a parti: il riepilogo non aspetta.
-    let outcome = Outcome { log: log.lines, freed, moved, failures: log.failures, cleaned };
+    let outcome = Outcome {
+        log: log.lines,
+        freed,
+        moved,
+        failures: log.failures,
+        cleaned,
+        measured: log.measured,
+        unmeasured: log.unmeasured,
+    };
     send(&tx, &waker, Msg::Done(Box::new(outcome)));
 }
 
@@ -1069,7 +1115,7 @@ struct TergoGui {
     history_error: Option<String>,
     /// Alla prossima analisi delle cache si salva la base di confronto.
     base_due: bool,
-    /// Giorno fino al quale non riproporre lo svuotamento della quarantena.
+    /// Istante (`now`) fino al quale non riproporre lo svuotamento della quarantena.
     snooze_until: i64,
     space: Option<Vec<SpaceItem>>,
     space_rx: Option<Receiver<Vec<SpaceItem>>>,
@@ -1113,7 +1159,9 @@ impl TergoGui {
             .unwrap_or(DEFAULT_AGE_IDX);
         let mut orphan_opts = OrphanScanOptions::default();
         prefs.read_bool("appdata.in_forse_recenti", &mut orphan_opts.include_recent_questionable);
-        let snooze_until = prefs.get("quarantena_rimandata_al").and_then(|v| v.parse().ok()).unwrap_or(0);
+        let snooze_until = prefs.get("quarantena_rimandata_al").and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
+        // La 1.7.0 salvava il numero del giorno invece dei secondi.
+        let snooze_until = if snooze_until < 1_000_000 { snooze_until * history::DAY } else { snooze_until };
         let mut tour_done = false;
         prefs.read_bool("tour_visto", &mut tour_done);
         let mut app = TergoGui {
@@ -1312,11 +1360,8 @@ impl TergoGui {
                     self.busy = Busy::Running { index, total, label };
                 }
                 Msg::Done(outcome) => {
-                    if outcome.freed + outcome.moved > 0 {
-                        let stamp = win::local_timestamp_compact();
-                        let r = self.history.add_run(&stamp, outcome.freed, outcome.moved, outcome.failures, self.persist);
-                        self.history_error = r.err();
-                    }
+                    let r = self.history.add_run(&win::local_timestamp_compact(), &outcome, self.persist);
+                    self.history_error = r.err();
                     self.base_due |= outcome.cleaned;
                     self.outcome = Some(*outcome);
                     self.outcome_open = true;
@@ -1350,7 +1395,7 @@ impl TergoGui {
                 }
             }
             Act::Snooze => {
-                self.snooze_until = today() + QUARANTINE_DAYS;
+                self.snooze_until = now() + QUARANTINE_DAYS * history::DAY + 3600;
                 ctx.toast(Some(Icon::Check), "Te lo richiedo tra 30 giorni".to_string());
             }
             Act::Tour => {
@@ -2173,20 +2218,22 @@ fn page_quarantine(ui: &mut Ui, c: PageCtx) {
     }
 }
 
-fn today() -> i64 {
-    history::day_of(&win::local_timestamp_compact()).unwrap_or(0)
+/// Ora locale in secondi, confrontabile con le date di lotti e storico.
+fn now() -> i64 {
+    history::seconds_of(&win::local_timestamp_compact()).unwrap_or(0)
 }
 
 /// Elementi in quarantena da almeno `QUARANTINE_DAYS` giorni. Un lotto senza data
-/// leggibile non scade mai.
-fn expired_items(items: &[QuarantineItem], today: i64) -> Vec<QuarantineItem> {
+/// valida non scade mai. Le date sono in ora locale: l'ora in piu' copre il passaggio
+/// all'ora legale, cosi' i 30 giorni sono sempre completi.
+fn expired_items(items: &[QuarantineItem], now: i64) -> Vec<QuarantineItem> {
     items
         .iter()
         .filter(|i| {
             i.batch
                 .strip_prefix("batch-")
-                .and_then(history::day_of)
-                .is_some_and(|d| today - d >= QUARANTINE_DAYS)
+                .and_then(history::seconds_of)
+                .is_some_and(|t| now - t >= QUARANTINE_DAYS * history::DAY + 3600)
         })
         .cloned()
         .collect()
@@ -2275,8 +2322,8 @@ fn page_space(ui: &mut Ui, items: Option<&[SpaceItem]>, measuring: bool, act: &m
 
 fn page_history(ui: &mut Ui, h: &History, s: &Scans) {
     page_title(ui, "Storico", "Quanto hai liberato con questa finestra e cosa torna a crescere.");
-    let today = today();
-    let (all, month) = h.freed(today);
+    let now = now();
+    let (all, month) = h.freed(now);
     ui.card(|ui| {
         let tc = ui.surface.text_color();
         ui.caption("LIBERATI IN TOTALE");
@@ -2288,11 +2335,10 @@ fn page_history(ui: &mut Ui, h: &History, s: &Scans) {
         ));
     });
     section(ui, "Cosa ricresce più in fretta", |ui| {
-        if s.parts[P_CLEAN] == Part::Missing {
-            ui.secondary("Analisi in corso…");
+        let Some(growth) = h.growth(s, now) else {
+            ui.secondary("Aspetto l'analisi aggiornata delle cache…");
             return;
-        }
-        let growth = h.growth(&s.report, today);
+        };
         if growth.is_empty() {
             ui.secondary("Serve almeno un giorno dall'ultima Pulizia sicura per vedere cosa è ricresciuto.");
         }
@@ -2312,7 +2358,11 @@ fn page_history(ui: &mut Ui, h: &History, s: &Scans) {
             if i > 0 {
                 ui.separator();
             }
-            let mut detail = format!("{} liberati", human(r.freed));
+            let mut detail = if r.freed + r.moved == 0 && !r.unmeasured.is_empty() {
+                "spazio non misurato".to_string()
+            } else {
+                format!("{} liberati", human(r.freed))
+            };
             if r.moved > 0 {
                 detail.push_str(&format!(" · {} in quarantena", human(r.moved)));
             }
@@ -2320,9 +2370,15 @@ fn page_history(ui: &mut Ui, h: &History, s: &Scans) {
                 detail.push_str(&format!(" · {}", plural(r.failures as usize, "avviso", "avvisi")));
             }
             info_row(ui, None, &history::pretty(&r.stamp), &detail);
+            if !r.measured.is_empty() {
+                ui.caption(&format!("Nel totale: {}", r.measured));
+            }
+            if !r.unmeasured.is_empty() {
+                ui.caption(&format!("Riuscite, spazio non misurato: {}", r.unmeasured));
+            }
         }
     });
-    note(ui, "Le cache dei browser si confrontano solo se i browser erano chiusi. Le pulizie fatte da console non sono comprese.");
+    note(ui, "Le cache dei browser si confrontano solo se i browser erano chiusi. Le pulizie fatte da console o nella finestra di Pulizia disco non sono comprese.");
 }
 
 // ---------------------------------------------------------------------------
@@ -2484,8 +2540,8 @@ impl App for TergoGui {
         if self.page == PAGE_SPACE && self.space.is_none() {
             self.start_space(ctx);
         }
-        let expired = if self.scans.parts[P_QUARANTINE] == Part::Fresh && today() >= self.snooze_until {
-            expired_items(&self.scans.quarantine, today())
+        let expired = if self.scans.parts[P_QUARANTINE] == Part::Fresh && now() >= self.snooze_until {
+            expired_items(&self.scans.quarantine, now())
         } else {
             Vec::new()
         };
@@ -2849,7 +2905,7 @@ fn capture(dir: &str) -> Result<(), String> {
         freed: 0,
         moved: 734 << 20,
         failures: 1,
-        cleaned: false,
+        ..Outcome::default()
     });
     app.outcome_open = true;
     hl.settle(&mut app, 3.0);
@@ -2953,10 +3009,18 @@ mod tests {
 
     #[test]
     fn quarantine_expires_after_thirty_days() {
-        let day = history::day_of("20261222").unwrap();
-        let items = ["batch-20261122-235959", "batch-20261123-000000", "batch-senzadata", "altro"].map(quarantined);
-        let old: Vec<_> = expired_items(&items, day).into_iter().map(|i| i.batch).collect();
-        assert_eq!(old, ["batch-20261122-235959"]);
+        let items = [
+            "batch-20261122-100000", "batch-20261122-100000-2", "batch-20261122-100001", "batch-20260231-100000",
+            "batch-senzadata", "altro",
+        ]
+        .map(quarantined);
+        let old = |now: &str| -> Vec<String> {
+            let now = history::seconds_of(now).unwrap();
+            expired_items(&items, now).into_iter().map(|i| i.batch).collect()
+        };
+        assert!(old("20261222-000000").is_empty(), "stessa data, ma 30 giorni non ancora trascorsi");
+        assert!(old("20261222-105959").is_empty());
+        assert_eq!(old("20261222-110000"), ["batch-20261122-100000", "batch-20261122-100000-2"]);
     }
 
     #[test]
@@ -2977,8 +3041,19 @@ mod tests {
     }
 
     #[test]
+    fn external_tools_are_recorded_only_when_they_succeed() {
+        let mut log = Log::default();
+        log.tool(Step::Docker.label(), 0, true);
+        log.tool(Step::Dism.label(), 87, false);
+        assert_eq!(log.unmeasured, [Step::Docker.label()]);
+        assert_eq!((log.failures, log.lines.len()), (1, 2));
+        assert!(log.measured.is_empty(), "spazio non noto: fuori dai totali");
+    }
+
+    #[test]
     fn batch_date_is_readable() {
         assert_eq!(batch_date("batch-20261215-183049"), "15/12/2026");
+        assert_eq!(batch_date("batch-20260231-183049"), "batch-20260231-183049");
         assert_eq!(batch_date("altro"), "altro");
     }
 
@@ -3063,8 +3138,21 @@ mod tests {
         app.start_steps(&hl.ctx, vec![Step::Clean { cats, opts: CleanOptions::default() }]);
         wait(&mut app, &mut hl);
         assert!(!dump.exists());
-        assert!(app.outcome_open && app.history.freed(today()).0 == 4096);
-        assert_eq!(History::load().freed(today()), (4096, 4096), "storico su disco");
+        assert!(app.outcome_open && app.history.freed(now()).0 == 4096);
+        assert_eq!(History::load().freed(now()), (4096, 4096), "storico su disco");
+        assert_eq!(app.history.runs[0].measured, "Pulizia sicura dei file");
+
+        // Solo shim orfani: pochi byte, ma la pulizia resta nello storico.
+        let npm = dir.join("Roaming").join("npm");
+        std::fs::create_dir_all(&npm).unwrap();
+        let shim = format!("@\"{}\" %*\r\n", dir.join("sparito").join("app.exe").display());
+        std::fs::write(npm.join("tergoprova.cmd"), &shim).unwrap();
+        app.start_steps(&hl.ctx, vec![Step::Shims]);
+        wait(&mut app, &mut hl);
+        assert!(!npm.join("tergoprova.cmd").exists(), "shim spostato");
+        let run = &app.history.runs[1];
+        assert_eq!((run.freed, run.moved), (0, shim.len() as u64));
+        assert_eq!(run.measured, "Shim orfani in quarantena");
         app.handle(&mut hl.ctx, Act::Snooze);
         hl.step(&mut app, 0.05, &[]);
         drop((app, hl));
@@ -3072,7 +3160,7 @@ mod tests {
         let app = TergoGui::new(PAGE_ALL, Prefs::load(), true);
         assert!(app.cached_at.is_some() && !app.scans.blank(PAGE_CLEAN), "riapertura: dati subito visibili");
         assert!(!app.scans.ready(PAGE_CLEAN), "ma non utilizzabili per agire");
-        assert_eq!(app.snooze_until, today() + QUARANTINE_DAYS);
+        assert!((app.snooze_until - now() - 30 * history::DAY - 3600).abs() < 120);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

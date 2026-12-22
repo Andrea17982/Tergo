@@ -1,6 +1,7 @@
 //! Wrapper Win32 minimali, scritti a mano per evitare dipendenze esterne.
 //! Tutte le chiamate sono usate in sola lettura, tranne:
 //!  - `delete_file_safe` (cancella un singolo file gia' validato dal chiamante)
+//!  - `Pinned::delete` (elimina l'elemento aperto, usata solo nella quarantena)
 //!  - `relaunch_elevated` (riavvia l'app con UAC, su richiesta esplicita)
 
 #![allow(non_snake_case)]
@@ -23,7 +24,11 @@ pub const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
 pub const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 
 const DELETE: u32 = 0x0001_0000;
+const FILE_READ_ATTRIBUTES: u32 = 0x80;
 const FILE_SHARE_ALL: u32 = 0x7;
+const FILE_SHARE_READ_WRITE: u32 = 0x3;
+const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+const FILE_DISPOSITION_INFO_EX_CLASS: i32 = 21;
 const OPEN_EXISTING: u32 = 3;
 const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 const FILE_DISPOSITION_INFO_CLASS: i32 = 4;
@@ -128,6 +133,7 @@ extern "system" {
         buffer_size: u32,
     ) -> i32;
     fn GetFileInformationByHandle(file: HANDLE, info: *mut ByHandleFileInformation) -> i32;
+    fn GetFinalPathNameByHandleW(file: HANDLE, path: *mut u16, size: u32, flags: u32) -> u32;
     fn CloseHandle(object: HANDLE) -> i32;
     fn GetLastError() -> u32;
     fn GetSystemInfo(info: *mut SystemInfo);
@@ -375,6 +381,96 @@ pub fn delete_file_safe(path: &Path) -> DeleteOutcome {
     match err {
         None => DeleteOutcome::Deleted,
         Some(code) => map_delete_error(code),
+    }
+}
+
+/// File o cartella reale tenuto aperto, mai un reparse point.
+///
+/// Per le cartelle la condivisione di cancellazione e' negata: finche' l'oggetto
+/// vive nessuno puo' rinominarle, eliminarle o sostituirle con una junction, quindi
+/// i percorsi che le attraversano non cambiano destinazione. `delete` agisce
+/// sull'handle, cioe' proprio sull'elemento controllato.
+pub struct Pinned {
+    handle: HANDLE,
+    pub is_dir: bool,
+    pub len: u64,
+}
+
+impl Pinned {
+    pub fn open(path: &Path) -> Result<Pinned, String> {
+        let path_w = wide_path(path);
+        let handle = unsafe {
+            CreateFileW(
+                path_w.as_ptr(),
+                DELETE | FILE_READ_ATTRIBUTES,
+                FILE_SHARE_READ_WRITE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+                std::ptr::null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(format!("non accessibile (codice {})", unsafe { GetLastError() }));
+        }
+        // Da qui in poi `Drop` chiude l'handle anche in caso di errore.
+        let mut pinned = Pinned { handle, is_dir: false, len: 0 };
+        let mut info: ByHandleFileInformation = unsafe { std::mem::zeroed() };
+        if unsafe { GetFileInformationByHandle(handle, &mut info) } == 0 {
+            return Err(format!("attributi non leggibili (codice {})", unsafe { GetLastError() }));
+        }
+        if info.file_attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err("e' un collegamento verso un'altra posizione".into());
+        }
+        pinned.is_dir = info.file_attributes & FILE_ATTRIBUTE_DIRECTORY != 0;
+        pinned.len = (u64::from(info.file_size_high) << 32) | u64::from(info.file_size_low);
+        Ok(pinned)
+    }
+
+    /// Percorso reale dell'elemento aperto, dopo ogni eventuale reindirizzamento.
+    pub fn final_path(&self) -> Option<PathBuf> {
+        let mut buf = vec![0u16; 1024];
+        loop {
+            let n = unsafe { GetFinalPathNameByHandleW(self.handle, buf.as_mut_ptr(), buf.len() as u32, 0) } as usize;
+            match n {
+                0 => return None,
+                n if n < buf.len() => return Some(PathBuf::from(String::from_utf16(&buf[..n]).ok()?)),
+                n => buf.resize(n + 1, 0),
+            }
+        }
+    }
+
+    /// Elimina l'elemento aperto (anche in sola lettura; una cartella solo se vuota).
+    pub fn delete(self) -> bool {
+        // DELETE | POSIX_SEMANTICS | IGNORE_READONLY_ATTRIBUTE
+        let mut flags: u32 = 0x1 | 0x2 | 0x10;
+        let ok = unsafe {
+            SetFileInformationByHandle(
+                self.handle,
+                FILE_DISPOSITION_INFO_EX_CLASS,
+                &mut flags as *mut u32 as *mut c_void,
+                size_of::<u32>() as u32,
+            )
+        };
+        if ok != 0 {
+            return true;
+        }
+        // File system senza la variante estesa (es. exFAT).
+        let mut disposition = FileDispositionInfo { delete_file: 1 };
+        unsafe {
+            SetFileInformationByHandle(
+                self.handle,
+                FILE_DISPOSITION_INFO_CLASS,
+                &mut disposition as *mut FileDispositionInfo as *mut c_void,
+                size_of::<FileDispositionInfo>() as u32,
+            ) != 0
+        }
+    }
+}
+
+impl Drop for Pinned {
+    fn drop(&mut self) {
+        unsafe { CloseHandle(self.handle) };
     }
 }
 

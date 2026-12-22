@@ -4,7 +4,7 @@ Leggi `HANDOFF.md` all'avvio di ogni nuova sessione per lo stato aggiornato del 
 
 ## Panoramica
 
-**Tergo 1.7.0** (`tergo`, `publish = false`, Rust edition 2021) e' un pulitore Windows minimale e prudente, scritto in italiano (documentazione, CLI, UI e commenti sono in italiano: mantieni questa convenzione).
+**Tergo 1.7.1** (`tergo`, `publish = false`, Rust edition 2021) e' un pulitore Windows minimale e prudente, scritto in italiano (documentazione, CLI, UI e commenti sono in italiano: mantieni questa convenzione).
 
 - Binario console principale: `tergo.exe` (senza dipendenze esterne, solo DLL di sistema Windows + `winsqlite3.dll` caricata dinamicamente quando serve, CRT statico, nessuna rete).
 - Binario GUI opzionale: `tergo-gui.exe` (UI nativa GPU con `rust-glass` 0.4 su wgpu, abilitata solo con `--features gui`). Non aggiungere mai dipendenze GUI al target default `tergo`.
@@ -29,7 +29,7 @@ Leggi `HANDOFF.md` all'avvio di ogni nuova sessione per lo stato aggiornato del 
 
 ## Test (`tests/`)
 
-- Unit test Rust: 30 `#[test]` nella libreria, piu' 8 nella GUI (`--features gui`) e 1 `#[ignore]` che simula i clic e richiede una GPU.
+- Unit test Rust: 32 `#[test]` nella libreria, piu' 11 nella GUI (`--features gui`) e 1 `#[ignore]` che simula i clic e richiede una GPU.
 - Script E2E PowerShell isolati (finti `USERPROFILE`/`APPDATA`/`LOCALAPPDATA`, nessun dato reale toccato):
   - `tests/e2e.ps1` (categorie cache/temp)
   - `tests/e2e-orphans.ps1` (residui AppData e ciclo quarantena/ripristino/eliminazione)
@@ -65,7 +65,7 @@ Nota: se `pwsh` non e' disponibile nell'ambiente corrente, usare Windows PowerSh
    - Categorie cache/temp: default 7 giorni (`168h`), minimo 24h (`creation` e `modified` entrambe piu' vecchie).
    - Residui AppData: minimo 30 giorni (`MIN_ORPHAN_IDLE_HOURS`); elementi "in forse" minimo 90 giorni (`QUESTIONABLE_IDLE_HOURS`, tranne backup `_bak` a 30 giorni). Un comando nel PATH non conta se interno alla cartella candidata; uno shim `.cmd/.bat` non conta se punta a un target inesistente.
    - Sessioni AI: grazia fissa 24h (`SESSION_GRACE_HOURS`), `cwd` leggibile obbligatorio, `git status --porcelain --untracked-files=no` pulito, controllo processi/API attivi fail-closed. OpenCode solo via API ufficiale (`opencode api DELETE /api/session/<id>`), Lumen solo con `Lumen.exe` e `lumen-daemon.exe` chiusi (`PRAGMA foreign_keys=ON`).
-5. **Quarantena reversibile**: residui AppData e file sessioni Claude Code/Codex vanno in `%LOCALAPPDATA%\Tergo\Quarantena\batch-YYYYMMDD-HHMMSS\` con `manifest.tsv` e rollback se la scrittura del manifest fallisce; il ripristino non sovrascrive mai cartelle ricomparse.
+5. **Quarantena reversibile**: residui AppData e file sessioni Claude Code/Codex vanno in `%LOCALAPPDATA%\Tergo\Quarantena\batch-YYYYMMDD-HHMMSS\` con `manifest.tsv` e rollback se la scrittura del manifest fallisce; il ripristino non sovrascrive mai cartelle ricomparse. Ripristino ed eliminazione passano sempre da `OpenBatch`: radice e lotto bloccati con `win::Pinned`, elemento confrontato con il manifest, eliminazione tramite handle solo se il percorso reale e' dentro il lotto.
 6. **Nessuna modifica a sistema/servizi**: non toccare registro, SysMain, Windows Update, `WinSxS`, `Installer`, `SoftwareDistribution`, `Package Cache` o WSL manualmente. Le operazioni di servicing restano delegate a `cleanmgr`, `DISM` e `Delete-DeliveryOptimizationCache`.
 7. **`.cargo/config.toml`**: compila con `-C target-cpu=native`, `+crt-static`, `/OPT:REF`, `/OPT:ICF`. I binari risultanti non sono portabili su CPU diverse senza ricompilare.
 8. **Non eseguire pulizie reali non richieste**: in sviluppo/test usa solo sandbox temporanee (`tests/*.ps1`) o modalita' di sola lettura (`--scan`, `--quarantine-orphans`, `--sessions` senza `--yes`).

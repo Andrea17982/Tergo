@@ -21,7 +21,6 @@ use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
 use std::io;
-use std::os::windows::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -1792,11 +1791,26 @@ fn write_manifest(batch_dir: &Path, entries: &[ManifestEntry]) -> io::Result<()>
         text.push_str(&entry.files.to_string());
         text.push('\n');
     }
-    fs::write(batch_dir.join(MANIFEST_NAME), text)
+    let path = batch_dir.join(MANIFEST_NAME);
+    check_manifest(&path)?;
+    fs::write(path, text)
+}
+
+/// Il manifest deve essere un file vero: mai leggere o scrivere tramite un link.
+fn check_manifest(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if !meta.is_file() || win::is_reparse(&meta) => {
+            Err(io::Error::other("manifest non valido"))
+        }
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
 }
 
 fn read_manifest(batch_dir: &Path) -> io::Result<Vec<ManifestEntry>> {
-    let text = fs::read_to_string(batch_dir.join(MANIFEST_NAME))?;
+    let path = batch_dir.join(MANIFEST_NAME);
+    check_manifest(&path)?;
+    let text = fs::read_to_string(path)?;
     let mut entries = Vec::new();
     for line in text.lines() {
         if line.is_empty() {
@@ -2044,6 +2058,10 @@ pub fn quarantine_external(items: &[ExternalQuarantineItem]) -> QuarantineMoveRe
 
 fn list_quarantine_in(root: &Path) -> Vec<QuarantineItem> {
     let mut items = Vec::new();
+    // Una radice reindirizzata non e' la quarantena di Tergo.
+    if !fs::symlink_metadata(root).is_ok_and(|m| m.is_dir() && !win::is_reparse(&m)) {
+        return items;
+    }
     let Ok(rd) = fs::read_dir(root) else {
         return items;
     };
@@ -2094,85 +2112,150 @@ pub fn list_quarantine() -> Vec<QuarantineItem> {
         .unwrap_or_default()
 }
 
-fn rewrite_batch_manifest(root: &Path, batch: &str) {
-    if !safe_batch_name(batch) {
-        return;
+/// Radice e lotto bloccati per tutta la durata di un'azione: sono cartelle reali
+/// e nessuno puo' reindirizzarle finche' l'oggetto vive.
+struct OpenBatch {
+    dir: PathBuf,
+    entries: Vec<ManifestEntry>,
+    /// Percorso reale del lotto: tutto cio' che si elimina deve starci dentro.
+    real: PathBuf,
+    pin: win::Pinned,
+    _parents: Vec<win::Pinned>,
+}
+
+impl OpenBatch {
+    fn open(root: &Path, batch: &str) -> Result<OpenBatch, String> {
+        if !safe_batch_name(batch) {
+            return Err("riferimento quarantena non valido".into());
+        }
+        let pin_dir = |path: &Path, what: &str| -> Result<win::Pinned, String> {
+            match win::Pinned::open(path) {
+                Ok(pin) if pin.is_dir => Ok(pin),
+                Ok(_) => Err(format!("{what} non e' una cartella")),
+                Err(e) => Err(format!("{what}: {e}")),
+            }
+        };
+        let mut parents = Vec::new();
+        if let Some(parent) = root.parent() {
+            parents.push(pin_dir(parent, "cartella di Tergo")?);
+        }
+        let root_pin = pin_dir(root, "quarantena")?;
+        let real_root = root_pin.final_path().ok_or("percorso della quarantena non verificabile")?;
+        parents.push(root_pin);
+        let dir = root.join(batch);
+        let pin = pin_dir(&dir, "lotto")?;
+        let real = pin
+            .final_path()
+            .filter(|p| p.parent() == Some(real_root.as_path()))
+            .ok_or("il lotto non e' dentro la quarantena")?;
+        let entries = read_manifest(&dir).map_err(|e| format!("manifest non leggibile: {e}"))?;
+        Ok(OpenBatch { dir, entries, real, pin, _parents: parents })
     }
-    let batch_dir = root.join(batch);
-    let Ok(entries) = read_manifest(&batch_dir) else {
-        return;
-    };
-    let remaining: Vec<ManifestEntry> = entries
-        .into_iter()
-        .filter(|entry| batch_dir.join(&entry.rel_dir).exists())
-        .collect();
-    if remaining.is_empty() {
-        let _ = fs::remove_file(batch_dir.join(MANIFEST_NAME));
-        let _ = fs::remove_dir(&batch_dir);
-    } else {
-        let _ = write_manifest(&batch_dir, &remaining);
+
+    /// L'elemento confermato dall'utente deve essere ancora quello registrato.
+    fn item_path(&self, item: &QuarantineItem) -> Result<PathBuf, String> {
+        if !safe_rel_dir(&item.rel_dir) {
+            return Err("riferimento quarantena non valido".into());
+        }
+        let same = self.entries.iter().any(|e| {
+            e.rel_dir == item.rel_dir
+                && e.source == item.source
+                && e.kind == item.kind
+                && e.bytes == item.bytes
+                && e.files == item.files
+        });
+        if !same {
+            return Err("elemento cambiato o non piu' registrato in quarantena".into());
+        }
+        Ok(self.dir.join(&item.rel_dir))
+    }
+
+    /// Toglie dal manifest cio' che non c'e' piu'; un lotto vuoto viene rimosso.
+    fn finish(self) {
+        let remaining: Vec<ManifestEntry> = self
+            .entries
+            .into_iter()
+            .filter(|entry| fs::symlink_metadata(self.dir.join(&entry.rel_dir)).is_ok())
+            .collect();
+        if remaining.is_empty() {
+            let _ = fs::remove_file(self.dir.join(MANIFEST_NAME));
+            self.pin.delete();
+        } else {
+            let _ = write_manifest(&self.dir, &remaining);
+        }
     }
 }
 
-fn restore_items_in(root: &Path, items: &[QuarantineItem]) -> QuarantineActionResult {
+/// Esegue `action` su ogni elemento, un lotto alla volta, con radice e lotto bloccati.
+/// `action` restituisce byte e file trattati e l'eventuale motivo del mancato esito.
+fn for_each_item(
+    root: &Path,
+    items: &[QuarantineItem],
+    action: impl Fn(&OpenBatch, &Path, &QuarantineItem) -> (u64, u64, Result<(), String>),
+) -> QuarantineActionResult {
     let mut result = QuarantineActionResult::default();
-    let mut affected: HashSet<String> = HashSet::new();
+    let mut batches: Vec<&str> = Vec::new();
     for item in items {
-        let label = item.original_label();
-        if !safe_batch_name(&item.batch) || !safe_rel_dir(&item.rel_dir) {
-            result
-                .failed
-                .push((label, "riferimento quarantena non valido".into()));
-            continue;
+        if !batches.contains(&item.batch.as_str()) {
+            batches.push(&item.batch);
         }
-        let item_path = root.join(&item.batch).join(&item.rel_dir);
-        match fs::symlink_metadata(&item_path) {
-            Ok(meta) if (meta.is_dir() || meta.is_file()) && !win::is_reparse(&meta) => {}
-            _ => {
-                result
-                    .failed
-                    .push((label, "elemento non trovato in quarantena".into()));
+    }
+    for name in batches {
+        let chosen = items.iter().filter(|i| i.batch == name);
+        let batch = match OpenBatch::open(root, name) {
+            Ok(batch) => batch,
+            Err(e) => {
+                result.failed.extend(chosen.map(|i| (i.original_label(), e.clone())));
                 continue;
             }
+        };
+        let mut changed = false;
+        for item in chosen {
+            let label = item.original_label();
+            let (bytes, files, outcome) = match batch.item_path(item) {
+                Ok(path) => action(&batch, &path, item),
+                Err(e) => (0, 0, Err(e)),
+            };
+            result.bytes += bytes;
+            result.files += files;
+            match outcome {
+                Ok(()) => {
+                    result.done.push(label);
+                    changed = true;
+                }
+                Err(e) => result.failed.push((label, e)),
+            }
+        }
+        if changed {
+            batch.finish();
+        }
+    }
+    result
+}
+
+fn restore_items_in(root: &Path, items: &[QuarantineItem]) -> QuarantineActionResult {
+    for_each_item(root, items, |_, item_path, item| {
+        let fail = |e: String| (0, 0, Err(e));
+        match fs::symlink_metadata(item_path) {
+            Ok(meta) if (meta.is_dir() || meta.is_file()) && !win::is_reparse(&meta) => {}
+            _ => return fail("elemento non trovato in quarantena".into()),
         }
         if !item.source.is_absolute() {
-            result
-                .failed
-                .push((label, "percorso originale non valido".into()));
-            continue;
+            return fail("percorso originale non valido".into());
         }
         if item.source.exists() {
-            result.failed.push((
-                label,
-                format!("la destinazione esiste gia': {}", item.source.display()),
-            ));
-            continue;
+            return fail(format!("la destinazione esiste gia': {}", item.source.display()));
         }
         if let Some(parent) = item.source.parent() {
             if let Err(e) = fs::create_dir_all(parent) {
-                result.failed.push((
-                    label,
-                    format!("impossibile ricreare la cartella originale: {e}"),
-                ));
-                continue;
+                return fail(format!("impossibile ricreare la cartella originale: {e}"));
             }
         }
-        match fs::rename(&item_path, &item.source) {
-            Ok(()) => {
-                result.done.push(label);
-                result.bytes += item.bytes;
-                result.files += item.files;
-                affected.insert(item.batch.clone());
-            }
-            Err(e) => result
-                .failed
-                .push((label, format!("ripristino non riuscito: {e}"))),
+        match fs::rename(item_path, &item.source) {
+            Ok(()) => (item.bytes, item.files, Ok(())),
+            Err(e) => fail(format!("ripristino non riuscito: {e}")),
         }
-    }
-    for batch in affected {
-        rewrite_batch_manifest(root, &batch);
-    }
-    result
+    })
 }
 
 pub fn restore_items(items: &[QuarantineItem]) -> QuarantineActionResult {
@@ -2190,101 +2273,57 @@ pub fn restore_items(items: &[QuarantineItem]) -> QuarantineActionResult {
 struct PurgeStats {
     bytes: u64,
     files: u64,
-    dirs: u64,
 }
 
-fn purge_tree(path: &Path, st: &mut PurgeStats) -> bool {
-    let meta = match fs::symlink_metadata(path) {
-        Ok(meta) => meta,
+/// Elimina un albero dentro `real` (percorso reale del lotto). Ogni elemento viene
+/// aperto senza seguire reparse point, se ne controlla la posizione reale e si
+/// elimina tramite lo stesso handle; ogni cartella resta bloccata mentre la si svuota.
+fn purge_tree(path: &Path, real: &Path, st: &mut PurgeStats) -> bool {
+    match fs::symlink_metadata(path) {
         Err(e) => return e.kind() == io::ErrorKind::NotFound,
+        Ok(meta) if win::is_reparse(&meta) => return false,
+        Ok(_) => {}
+    }
+    let Ok(pin) = win::Pinned::open(path) else {
+        return false;
     };
-    if win::is_reparse(&meta) {
+    if !pin.final_path().is_some_and(|p| p != real && p.starts_with(real)) {
         return false;
     }
-    let file_type = meta.file_type();
-    if file_type.is_file() {
-        if meta.file_attributes() & win::FILE_ATTRIBUTE_READONLY != 0 {
-            win::clear_readonly(path);
+    if !pin.is_dir {
+        let len = pin.len;
+        let deleted = pin.delete();
+        if deleted {
+            st.files += 1;
+            st.bytes += len;
         }
-        return match win::delete_file_safe(path) {
-            win::DeleteOutcome::Deleted => {
-                st.files += 1;
-                st.bytes += meta.len();
-                true
-            }
-            win::DeleteOutcome::Missing => true,
-            _ => false,
-        };
+        return deleted;
     }
-    if file_type.is_dir() {
-        let Ok(rd) = fs::read_dir(path) else {
-            return false;
-        };
-        let mut all_gone = true;
-        for entry in rd {
-            match entry {
-                Ok(entry) => {
-                    if !purge_tree(&entry.path(), st) {
-                        all_gone = false;
-                    }
-                }
-                Err(_) => all_gone = false,
-            }
-        }
-        if !all_gone {
-            return false;
-        }
-        match fs::remove_dir(path) {
-            Ok(()) => {
-                st.dirs += 1;
-                true
-            }
-            Err(e) => e.kind() == io::ErrorKind::NotFound,
-        }
-    } else {
-        false
+    let Ok(rd) = fs::read_dir(path) else {
+        return false;
+    };
+    let mut all_gone = true;
+    for entry in rd {
+        all_gone &= entry.is_ok_and(|e| purge_tree(&e.path(), real, st));
     }
+    all_gone && pin.delete()
 }
 
 fn purge_items_in(root: &Path, items: &[QuarantineItem]) -> QuarantineActionResult {
-    let mut result = QuarantineActionResult::default();
-    let mut affected: HashSet<String> = HashSet::new();
-    for item in items {
-        let label = item.original_label();
-        if !safe_batch_name(&item.batch) || !safe_rel_dir(&item.rel_dir) {
-            result
-                .failed
-                .push((label, "riferimento quarantena non valido".into()));
-            continue;
-        }
-        let item_path = root.join(&item.batch).join(&item.rel_dir);
-        match fs::symlink_metadata(&item_path) {
+    for_each_item(root, items, |batch, item_path, _| {
+        match fs::symlink_metadata(item_path) {
             Ok(meta) if (meta.is_dir() || meta.is_file()) && !win::is_reparse(&meta) => {}
-            _ => {
-                result
-                    .failed
-                    .push((label, "elemento non trovato in quarantena".into()));
-                continue;
-            }
+            _ => return (0, 0, Err("elemento non trovato in quarantena".into())),
         }
         let mut stats = PurgeStats::default();
-        let gone = purge_tree(&item_path, &mut stats);
-        result.bytes += stats.bytes;
-        result.files += stats.files;
-        if gone && !item_path.exists() {
-            result.done.push(label);
-            affected.insert(item.batch.clone());
+        let gone = purge_tree(item_path, &batch.real, &mut stats);
+        let outcome = if gone && fs::symlink_metadata(item_path).is_err() {
+            Ok(())
         } else {
-            result.failed.push((
-                label,
-                "non eliminato completamente (file in uso o non accessibili)".into(),
-            ));
-        }
-    }
-    for batch in affected {
-        rewrite_batch_manifest(root, &batch);
-    }
-    result
+            Err("non eliminato completamente (file in uso o non accessibili)".into())
+        };
+        (stats.bytes, stats.files, outcome)
+    })
 }
 
 pub fn purge_items(items: &[QuarantineItem]) -> QuarantineActionResult {
@@ -2583,5 +2622,94 @@ mod tests {
         assert!(is_versioned_jetbrains_dir("PyCharm2024.3"));
         assert!(!is_versioned_jetbrains_dir("Toolbox"));
         assert!(!is_versioned_jetbrains_dir("ConsentOptions"));
+    }
+
+    /// Lotto con un elemento e, fuori dalla quarantena, una cartella da non toccare.
+    fn redirect_fixture(name: &str) -> (PathBuf, PathBuf, PathBuf, Vec<QuarantineItem>) {
+        let base = fixture(name);
+        let root = base.join("Quarantena");
+        let batch = root.join("batch-20260101-101010");
+        let outside = base.join("fuori");
+        for dir in [&batch, &outside] {
+            fs::create_dir_all(dir.join("App").join("sub")).unwrap();
+            fs::write(dir.join("App").join("sub").join("dato.txt"), b"prezioso").unwrap();
+            let entry = ManifestEntry {
+                rel_dir: "App".into(),
+                kind: "Local".into(),
+                source: base.join("origine").join("App"),
+                bytes: 8,
+                files: 1,
+            };
+            write_manifest(dir, &[entry]).unwrap();
+        }
+        let items = list_quarantine_in(&root);
+        assert_eq!(items.len(), 1);
+        (base, root, outside, items)
+    }
+
+    fn junction(link: &Path, target: &Path) {
+        let out = win::command("cmd").args(["/C", "mklink", "/J"]).arg(link).arg(target).output().unwrap();
+        assert!(out.status.success(), "mklink: {}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    #[test]
+    fn purge_and_restore_refuse_redirected_quarantine() {
+        for swap in ["radice", "lotto", "elemento", "interno"] {
+            let (base, root, outside, items) = redirect_fixture("redirect");
+            // Dopo l'anteprima una cartella diventa una junction verso l'esterno.
+            let batch = root.join(&items[0].batch);
+            let (link, target) = match swap {
+                "radice" => {
+                    fs::create_dir_all(base.join("finta")).unwrap();
+                    fs::rename(&outside, base.join("finta").join(&items[0].batch)).unwrap();
+                    (root.clone(), base.join("finta"))
+                }
+                "lotto" => (batch.clone(), outside.clone()),
+                "elemento" => (batch.join("App"), outside.join("App")),
+                _ => (batch.join("App").join("sub"), outside.join("App").join("sub")),
+            };
+            fs::rename(&link, base.join("spostata")).unwrap();
+            junction(&link, &target);
+            let r = purge_items_in(&root, &items);
+            assert!(r.done.is_empty() && r.failed.len() == 1 && r.bytes == 0, "{swap}: {:?}", r.failed);
+            if swap != "interno" {
+                let r = restore_items_in(&root, &items);
+                assert!(r.done.is_empty() && r.failed.len() == 1, "ripristino {swap}");
+            }
+            let kept = if swap == "radice" { target.join(&items[0].batch).join("App") } else { outside.join("App") };
+            assert_eq!(fs::read(kept.join("sub").join("dato.txt")).unwrap(), b"prezioso", "{swap}");
+            fs::remove_dir(&link).unwrap();
+            let _ = fs::remove_dir_all(&base);
+        }
+    }
+
+    #[test]
+    fn open_batch_cannot_be_swapped_and_checks_the_manifest() {
+        let (base, root, outside, items) = redirect_fixture("pin");
+        let batch = root.join(&items[0].batch);
+        let open = OpenBatch::open(&root, &items[0].batch).unwrap();
+        assert!(fs::rename(&batch, base.join("via")).is_err(), "lotto bloccato");
+        assert!(fs::rename(&root, base.join("via")).is_err(), "radice bloccata");
+        // Un handle aperto fuori dal lotto non passa il controllo di posizione.
+        assert!(!purge_tree(&outside.join("App"), &open.real, &mut PurgeStats::default()));
+        assert!(outside.join("App").join("sub").join("dato.txt").exists());
+        drop(open);
+
+        let mut other = items.clone();
+        other[0].source = base.join("altrove");
+        assert!(purge_items_in(&root, &other).done.is_empty(), "elemento diverso da quello confermato");
+        assert!(batch.join("App").exists());
+
+        // Hard link e sola lettura: sparisce solo il nome in quarantena.
+        let file = batch.join("App").join("sub").join("dato.txt");
+        fs::hard_link(&file, base.join("gemello.txt")).unwrap();
+        let mut perms = fs::metadata(&file).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&file, perms).unwrap();
+        let r = purge_items_in(&root, &items);
+        assert!(r.failed.is_empty() && r.bytes == 8, "{:?}", r.failed);
+        assert!(!batch.exists() && base.join("gemello.txt").exists());
+        assert!(win::clear_readonly(&base.join("gemello.txt")));
+        let _ = fs::remove_dir_all(&base);
     }
 }
