@@ -5,18 +5,20 @@
 
 **Tergo** misura lo spazio occupato da cache e file temporanei su Windows. Per ogni file escluso puoi vedere il motivo, per esempio se è troppo recente o ancora in uso.
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/readme/tergo-it-dark.png">
+    <img src="docs/readme/tergo-it.png" width="880" alt="Tutto in uno con dati di esempio">
+  </picture>
+</p>
+
 ## Prima scansione
 
-Apri **Tutto in uno** in `tergo-gui.exe` per vedere quanto spazio potresti recuperare. Seleziona **Modifica** accanto a un gruppo per controllare le singole voci prima di avviare la pulizia.
+Scarica e apri [tergo-gui.exe](https://github.com/Andrea17982/Tergo/releases/latest/download/tergo-gui.exe). La prima scansione parte da sola e non modifica i file. Puoi scegliere **IT** o **EN** accanto al logo, anche dopo aver chiuso il tour. Tergo ricorda la lingua al riavvio.
 
-Se preferisci PowerShell, esegui questi comandi dalla cartella di `tergo.exe`. Entrambi leggono i file senza modificarli.
+In **Tutto in uno** vedi quanto spazio potresti recuperare. Premi **Modifica** accanto a un gruppo per controllare le singole voci. Prima di procedere, **Pulisci tutto** ti mostra le azioni selezionate e chiede conferma.
 
-```powershell
-.\tergo.exe --scan
-.\tergo.exe --explain
-```
-
-Per impostazione predefinita Tergo salta cache e file temporanei creati o modificati negli ultimi sette giorni. Con `--explain` puoi vedere perché ha protetto una specifica cartella di AppData.
+Tergo salta le cache e i file temporanei creati o modificati negli ultimi sette giorni. Puoi cambiare la soglia in **Pulizia sicura**. In **Residui AppData → Cartelle protette** trovi il motivo di ogni esclusione.
 
 ## Cosa puoi recuperare
 
@@ -24,4 +26,4 @@ I residui di AppData finiscono in quarantena. Se scopri che un’app usa ancora 
 
 **La pulizia della cache e l’eliminazione delle sessioni di OpenCode o Lumen sono definitive.** Controlla queste voci prima di confermare.
 
-[Comandi](GUIDA.md#avvio-rapido) · [Controlli di sicurezza](GUIDA.md#controlli-prima-della-pulizia)
+[Guida](GUIDA.md#avvio-rapido) · [Controlli di sicurezza](GUIDA.md#controlli-prima-della-pulizia)

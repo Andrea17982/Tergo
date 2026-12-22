@@ -6,10 +6,14 @@ Questo file raccoglie lo stato tecnico del repository per consentire a una nuova
 
 ## Stato del repository
 
-- **Versione**: Tergo `1.7.1` (`Cargo.toml`, `publish = false`, Rust edition 2021)
+- **Versione**: Tergo `1.8.0` (`Cargo.toml`, `publish = false`, Rust edition 2021)
 - **Branch principale**: `main`
 - **Remoto**: `https://github.com/Andrea17982/tergo`
 - **Artefatti esclusi da Git**: `/target/`, `*.pdb`, `/*.exe`, `HANDOFF.local.md`
+
+## 1.8.0 · Interfaccia grafica bilingue
+
+La build produce solo `tergo-gui.exe` con `cargo build --release`. Rimossi il menu console, il binario CLI e i relativi script PowerShell. Le istruzioni sulle versioni precedenti hanno valore storico. La GUI usa la lingua di Windows fino alla scelta esplicita IT/EN. Il selettore del tour e quello nella barra laterale condividono la preferenza `language`. Per i README usare `TERGO_GUI_README=1` insieme a `TERGO_GUI_CAPTURE`. I dati sono sintetici.
 
 ## Funzionalita' completate (1.0 -> 1.7)
 
@@ -76,3 +80,7 @@ Il README raccoglie i primi comandi. `GUIDA.md` contiene le opzioni, le regole d
 ## Documentazione GitHub · 22 dicembre 2026
 
 README bilingue con prima scansione, quarantena e collegamenti alla guida. Entrambe le versioni usano assets/hero.svg con l’icona Spazio di assets/tergo.svg.
+
+## Verifiche 1.8.0
+
+Superati 31 test del motore, 12 test grafici senza GPU e 2 prove su GPU. Verificati cambio lingua con clic, riavvio, otto schede a 860×600 in entrambe le lingue e flusso su dati temporanei. Clippy superato. Per la release Windows x64 sono stati usati RUSTFLAGS con CRT statico e /OPT:REF, /OPT:ICF senza target-cpu=native.

@@ -197,7 +197,7 @@ mod tests {
         assert!(back.report.dev_targets[3].present);
         assert_eq!((back.win.storage_sense, back.win.recycle.items), (Some(true), 9));
         assert_eq!(back.appdata.candidates[0].display_path(), s.appdata.candidates[0].display_path());
-        for page in 0..PAGES.len() {
+        for page in 0..PAGE_KEYS.len() {
             assert!(page >= PAGE_SPACE || !back.ready(page), "mai agire su dati vecchi: {page}");
         }
 

@@ -308,7 +308,7 @@ pub struct OrphanReport {
     pub questionable: Vec<QuestionableItem>,
     /// Shim `.cmd/.bat` i cui target su unita' montate non esistono piu'.
     pub orphan_shims: Vec<OrphanShim>,
-    /// Cartelle AppData escluse e motivo esatto (usato da `--explain`, `D` e GUI).
+    /// Cartelle AppData escluse e motivo esatto mostrato nella GUI.
     pub skipped: Vec<SkippedFolder>,
     pub notes: Vec<String>,
 }
@@ -1249,7 +1249,7 @@ pub fn scan_orphans_with_opts(
             .take(8)
             .collect();
         report.notes.push(format!(
-            "Shim di comandi orfani (target mancante, spostabili in quarantena da L/GUI): {}",
+            "Shim di comandi orfani (target mancante, spostabili in quarantena da Residui AppData): {}",
             names.join(", ")
         ));
     }

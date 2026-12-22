@@ -1033,7 +1033,7 @@ fn collect_prep(admin: bool, opts: &CleanOptions) -> Prep {
         .collect();
     if !disabled_present.is_empty() {
         prep.notes[Cat::DevCache.idx()].push(format!(
-            "Sottovoci extra opt-in non selezionate: {} (selezionabili con --dev-extra / D / GUI)",
+            "Sottovoci extra opt-in non selezionate: {} (selezionabili in Pulizia sicura)",
             disabled_present.join(", ")
         ));
     }
@@ -1068,7 +1068,7 @@ fn collect_prep(admin: bool, opts: &CleanOptions) -> Prep {
         prep.notes[Cat::Prefetch.idx()]
             .push("Solo Temp di Windows e *.pf; SysMain non viene modificato".into());
     } else {
-        let reason = "richiede amministratore (usa E / --elevate)".to_string();
+        let reason = "richiede amministratore".to_string();
         prep.notes[Cat::Prefetch.idx()].push(format!("Richiede amministratore: {reason}"));
         prep.skipped_roots.push(SkippedRoot {
             cat: Cat::Prefetch,

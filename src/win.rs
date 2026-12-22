@@ -141,9 +141,6 @@ extern "system" {
     fn CreateToolhelp32Snapshot(flags: u32, process_id: u32) -> HANDLE;
     fn Process32FirstW(snapshot: HANDLE, entry: *mut ProcessEntry32W) -> i32;
     fn Process32NextW(snapshot: HANDLE, entry: *mut ProcessEntry32W) -> i32;
-    fn GetStdHandle(std_handle: u32) -> HANDLE;
-    fn GetConsoleMode(handle: HANDLE, mode: *mut u32) -> i32;
-    fn SetConsoleMode(handle: HANDLE, mode: u32) -> i32;
 }
 
 #[link(name = "kernel32")]
@@ -700,7 +697,7 @@ pub fn find_orphan_uninstall_entries() -> Vec<OrphanEntry> {
 }
 
 // ---------------------------------------------------------------------------
-// Profilo macchina, processi, servizi, console
+// Profilo macchina, processi, servizi
 // ---------------------------------------------------------------------------
 
 fn query_service_state(service_name: &str) -> Option<u32> {
@@ -1070,23 +1067,6 @@ pub fn running_processes() -> Option<HashSet<String>> {
     }
 }
 
-/// Abilita i colori ANSI solo se stdout e' una console reale.
-pub fn enable_virtual_terminal() -> bool {
-    const STD_OUTPUT_HANDLE: u32 = -11i32 as u32;
-    const ENABLE_VIRTUAL_TERMINAL_PROCESSING: u32 = 0x0004;
-    unsafe {
-        let handle = GetStdHandle(STD_OUTPUT_HANDLE);
-        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
-            return false;
-        }
-        let mut mode: u32 = 0;
-        if GetConsoleMode(handle, &mut mode) == 0 {
-            return false;
-        }
-        SetConsoleMode(handle, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING) != 0
-    }
-}
-
 /// Rilancia questo eseguibile con privilegi elevati (prompt UAC) e parametri.
 /// Usato solo dopo una richiesta esplicita dell'utente.
 pub fn relaunch_elevated_with(parameters: &str) -> Result<(), isize> {
@@ -1109,9 +1089,4 @@ pub fn relaunch_elevated_with(parameters: &str) -> Result<(), isize> {
     } else {
         Err(rc)
     }
-}
-
-/// Rilancia questo eseguibile con privilegi elevati (prompt UAC) in modalità menu.
-pub fn relaunch_elevated() -> Result<(), isize> {
-    relaunch_elevated_with("--elevated")
 }

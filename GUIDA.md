@@ -1,6 +1,6 @@
 # Tergo · Guida tecnica
 
-[Pagina principale](README.md)
+[Pagina principale](README.it.md)
 
 ## Controlli prima della pulizia
 
@@ -19,40 +19,7 @@
 
 ## Avvio rapido
 
-La compilazione per Windows usa Rust MSVC e il compilatore di risorse `rc.exe` del Windows SDK per incorporare [Spazio](assets/tergo.svg) in entrambi gli eseguibili. Le risorse sono già incluse nel repository.
-
-```powershell
-# Build console (zero dipendenze esterne)
-cargo build --release
-
-# Uso principale
-.\target\release\tergo.exe                              # menu interattivo
-.\target\release\tergo.exe --scan                       # analisi sola lettura
-.\target\release\tergo.exe --explain                    # cosa viene protetto/escluso e perche'
-.\target\release\tergo.exe --windows                    # stato cleanmgr, Sensore memoria, Cestino, DISM, Docker
-.\target\release\tergo.exe --cleanmgr sageset:1         # configura profilo Pulizia disco una volta
-.\target\release\tergo.exe --cleanmgr sagerun:1         # esegue il profilo salvato (silenzioso)
-.\target\release\tergo.exe --storage-sense              # apre Impostazioni > Sensore memoria
-.\target\release\tergo.exe --clean                      # anteprima categorie sicure (exit 2)
-.\target\release\tergo.exe --clean --yes                # pulisce solo categorie sicure
-.\target\release\tergo.exe --clean --yes --only devcache --dev-extra cargo,playwright --include-readonly
-.\target\release\tergo.exe --quarantine-orphans         # anteprima residui AppData
-.\target\release\tergo.exe --quarantine-shims           # anteprima shim .cmd/.bat orfani
-.\target\release\tergo.exe --quarantine-questionable "Local\AzureFunctionsTools" --yes  # solo le voci "in forse" nominate
-.\target\release\tergo.exe --sessions                   # anteprima sessioni AI concluse
-.\target\release\tergo.exe --full                       # flusso guidato con conferme SI/no (senza admin propone subito UAC)
-.\target\release\tergo.exe --elevate --full             # stesso flusso con UAC
-```
-
-Opzioni principali: `--all` (solo con `--clean`), `--only LISTA`, `--dev-extra LISTA` / `--dev-all` (sottovoci extra `devcache`), `--include-readonly` (solo in `devcache`), `--recent-questionable` (voci "in forse" da 30 giorni anziché 90), `--quarantine-questionable LISTA` (solo le voci "in forse" nominate; nome sconosciuto o ambiguo = nessuno spostamento), `--age-hours N` (24–43800, default 168), `--explain`, `--windows`, `--cleanmgr gui|sageset[:N]|sagerun[:N]|autoclean`, `--storage-sense`, `--yes`, `--help`, `--version`. I comandi in anteprima escono con codice `2` senza modificare nulla; con `--yes` escono con `0` (tutto riuscito) o `1` (errori o voci saltate al ricontrollo).
-
-### UI nativa GPU (opzionale)
-
-```powershell
-# Richiede rustc >= 1.90 (rust-glass 0.4, edition 2024)
-cargo build --profile gui --features gui --bin tergo-gui
-.\target\gui\tergo-gui.exe                              # tab: all | clean | windows | sessions | appdata | quarantine | space | history
-```
+Apri [tergo-gui.exe](https://github.com/Andrea17982/Tergo/releases/latest/download/tergo-gui.exe). Tergo usa la lingua di Windows al primo avvio, italiano sui sistemi italiani e inglese sugli altri. Per cambiare lingua usa il selettore del tour oppure **IT / EN** accanto al logo.
 
 La GUI usa [rust-glass](https://github.com/MasterKPG/rust-glass) 0.4 e segue il tema di Windows. Le otto schede sono:
 
@@ -81,16 +48,16 @@ Al primo avvio un tour in sei passi presenta le schede; si salta con **Salta** o
 | 2 | `updater` | `%LOCALAPPDATA%\*-updater` (`installer.exe`, `current.blockmap`, `pending\`) | sì |
 | 3 | `dumps` | `CrashDumps\*.dmp`, `CrashReportClient\*.dmp` e report WER utente | sì |
 | 4 | `browser` | Chrome/Edge/Brave/Vivaldi/Chromium/Arc/Opera/Opera GX/Firefox/LibreWolf/Waterfox/Zen/Floorp, WebView2 (`EBWebView`, a processo chiuso) e `INetCache` | sì |
-| 5 | `devcache` | Default: `uv`, `npm`, `pip`, `NuGet\v3-cache`, `electron`. Extra opt-in (`--dev-extra` / `D` / GUI): `pnpm-cache`, `yarn`, `bun`, `cargo` (solo `.crate`), `nuget-global`, `playwright` (>= 30 g), `gradle`, `go-build`, `ml-cache` | no |
+| 5 | `devcache` | Default: `uv`, `npm`, `pip`, `NuGet\v3-cache`, `electron`. Extra opt-in: `pnpm-cache`, `yarn`, `bun`, `cargo` (solo `.crate`), `nuget-global`, `playwright` (>= 30 g), `gradle`, `go-build`, `ml-cache` | no |
 | 6 | `prefetch` | `C:\Windows\Temp` e `C:\Windows\Prefetch\*.pf` (admin; SysMain intatto) | no |
 
-### Residui AppData e quarantena (`L`, `K`, `--quarantine-orphans`, `--quarantine-shims`)
+### Residui AppData e quarantena
 
-Invece di indovinare dal nome, incrocia più prove: registro di disinstallazione (32/64 bit), `Program Files` e `Programs`, Menu Start, pacchetti Appx/WinGet, eseguibili in `PATH` e directory CLI comuni, processi in esecuzione, app installate dentro `AppData`, cartelle progetto nelle radici dei drive fissi e `product-info.json` per **Android Studio** e **IDE JetBrains**. Un comando nel `PATH` interno alla stessa cartella candidata viene ignorato, così come gli shim `.cmd/.bat` che puntano a file mancanti su unità montate (spostabili in quarantena separatamente da `L → H`, `--quarantine-shims` o GUI).
+Invece di indovinare dal nome, incrocia più prove: registro di disinstallazione (32/64 bit), `Program Files` e `Programs`, Menu Start, pacchetti Appx/WinGet, eseguibili in `PATH` e directory CLI comuni, processi in esecuzione, app installate dentro `AppData`, cartelle progetto nelle radici dei drive fissi e `product-info.json` per **Android Studio** e **IDE JetBrains**. Un comando nel `PATH` interno alla stessa cartella candidata viene ignorato, così come gli shim `.cmd/.bat` che puntano a file mancanti su unità montate. Puoi spostare gli shim orfani in quarantena dalla scheda **Residui AppData**.
 
-Tutto ciò che supera i controlli e ha almeno 30 giorni di inattività viene spostato in quarantena con `manifest.tsv`; i casi ambigui (produttori noti o nomi generici) finiscono tra gli "in forse" (90 giorni di default, oppure 30 con `--recent-questionable` o toggle GUI) e vengono decisi solo su scelta esplicita: SI/no per ognuno in `L → F` o nella Fase 6 di `--full`, per nome con `--quarantine-questionable`, oppure con le caselle nella GUI. Per sapere *esattamente* perché ogni cartella è stata esclusa usa `--explain`, `X` nel menu, `D` dentro `L` o la sezione **Cartelle protette / escluse** nella GUI. Per esclusioni personalizzate locali (senza toccare il sorgente) è possibile creare `%LOCALAPPDATA%\Tergo\esclusioni.txt` con un nome cartella per riga (`#` per commenti, case-insensitive).
+Tergo verifica almeno 30 giorni di inattività prima di proporre un residuo. I casi ambigui compaiono tra le voci **In forse** dopo 90 giorni, riducibili a 30. Devi selezionarli singolarmente. La sezione **Cartelle protette** spiega le esclusioni. Per aggiungere eccezioni locali, crea `%LOCALAPPDATA%\Tergo\esclusioni.txt` con un nome di cartella per riga. Le righe che iniziano con `#` sono commenti.
 
-### Sessioni AI concluse (`A`, `--sessions`)
+### Sessioni AI concluse
 
 | CLI | Azione | Reversibile |
 |---|---|---|
@@ -102,18 +69,13 @@ Tutto ciò che supera i controlli e ha almeno 30 giorni di inattività viene spo
 
 Una sessione è idonea solo se non attiva, ferma da oltre 24 ore (`SESSION_GRACE_HOURS`), con `cwd` leggibile e con `git status --porcelain --untracked-files=no` pulito. Configurazioni, credenziali, plugin e file di progetto non vengono mai toccati.
 
-### Menu console
-
-`1`–`6` attiva/disattiva categorie · `S`/`T`/`N` selezioni rapide · `I` dettaglio · `D` sottovoci `devcache` e toggle `readonly` · `X` diagnostica "perché protetto" · `G` soglia giorni · `R` rianalizza · `P` pulisci · `L` residui AppData (`D` escluse, `H` shim orfani) · `A` sessioni AI · `K` quarantena (ripristina `R` / elimina `E` con `ELIMINA`) · `F` flusso completo guidato · `W` Pulizia disco Windows (`cleanmgr` `/d`, `/sageset:1`, `/sagerun:1`, `/autoclean`, Sensore memoria `S`, Archiviazione `M`, Cestino, shader cache GPU, dump sistema/WER, DISM, Delivery Optimization, Docker) · `E` eleva UAC · `Q` esci.
-
 ---
 
 ## Architettura per chi sviluppa
 
 ```text
 src/
-  lib.rs          esporta i moduli condivisi tra console e GUI
-  main.rs         parsing CLI e codici di uscita
+  lib.rs          esporta il motore di Tergo
   cleaner.rs      categorie cache/temp, scan/clean, radici extra
   diskcleanup.rs  cleanmgr, DISM (mai /ResetBase), DO, Docker, shader, dump sistema
   orphans.rs      prove incrociate AppData, voci "in forse", quarantena con manifest
@@ -121,17 +83,11 @@ src/
   space.rs        cartelle più pesanti, in sola lettura
   sqlite.rs       wrapper dinamico su winsqlite3.dll (no dipendenze C)
   win.rs          FFI Win32 (delete_file_safe, registro, processi, UAC, Cestino)
-  ui.rs           menu console e runner CLI (--scan, --clean, --full, --sessions)
-  gui/main.rs     UI nativa GPU rust-glass + Tutto in uno (solo con --features gui)
+  gui/i18n.rs     lingua, testi del motore e formattazione
+  gui/main.rs     UI nativa GPU rust-glass + Tutto in uno
   gui/prefs.rs    preferenze della GUI (chiave=valore, scrittura atomica)
   gui/cache.rs    ultima analisi, solo da mostrare all'apertura
   gui/history.rs  storico delle pulizie e ricrescita delle cache
-
-tests/
-  e2e.ps1         categorie cache/temp in sandbox isolata
-  e2e-orphans.ps1 ciclo residui AppData -> quarantena -> ripristino -> purge
-  e2e-full.ps1    flusso guidato --full con PATH minimo e risposte miste
-  e2e-sessions.ps1 sessioni AI, protezioni git/PID e flag invalidi
 ```
 
 ### Come leggere la codebase in 5 minuti
@@ -145,19 +101,16 @@ tests/
 
 ## Test e portabilità
 
+Servono Rust MSVC 1.90 o successivo e il compilatore di risorse del Windows SDK. La compilazione produce solo `target\release\tergo-gui.exe`.
+
 ```powershell
-cargo test                                         # 32 unit test
-cargo clippy --all-targets -- -D warnings
-cargo clippy --features gui --bin tergo-gui -- -D warnings
-cargo test --features gui --bin tergo-gui          # 11 unit test della GUI
-cargo test --features gui --bin tergo-gui -- --ignored   # clic, preferenze, storico e cache (richiede GPU)
-pwsh -NoProfile -File .\tests\e2e.ps1
-pwsh -NoProfile -File .\tests\e2e-orphans.ps1
-pwsh -NoProfile -File .\tests\e2e-full.ps1
-pwsh -NoProfile -File .\tests\e2e-sessions.ps1
+cargo test --locked
+cargo test --bin tergo-gui -- --ignored --test-threads=1
+cargo clippy --all-targets --locked -- -D warnings
+cargo build --release --locked
 ```
 
-Gli script E2E creano `USERPROFILE`/`APPDATA`/`LOCALAPPDATA` temporanei e non toccano dati reali. Se `pwsh` non è installato, si può usare Windows PowerShell verificando la compatibilità.
+Il test grafico richiede una GPU e usa cartelle temporanee. Per generare le quattro schermate dimostrative imposta `TERGO_GUI_README=1` e `TERGO_GUI_CAPTURE` con la destinazione dei BMP.
 
 > **Nota di compilazione (`.cargo/config.toml`)**: la configurazione include `-C target-cpu=native`, `+crt-static`, `/OPT:REF` e `/OPT:ICF`. Il binario prodotto è ottimizzato per la CPU di compilazione: prima di distribuirlo su altre macchine, rimuovi o sostituisci `target-cpu=native`.
 
@@ -168,4 +121,4 @@ Gli script E2E creano `USERPROFILE`/`APPDATA`/`LOCALAPPDATA` temporanei e non to
 - Tergo lascia sul disco file readonly nelle cache, cartelle ambigue, app recenti e sessioni con modifiche git tracciate.
 - Le eliminazioni database di OpenCode e Lumen non sono reversibili; in SQLite lo spazio liberato da OpenCode viene riutilizzato internamente senza ridurre subito la dimensione del file.
 - Un branch già pushato con PR aperta ma senza modifiche locali non è distinguibile da git come "lavoro in corso".
-- La quarantena occupa spazio finché non viene svuotata con `K → E → ELIMINA`.
+- La quarantena occupa spazio finché non viene svuotata con **Quarantena → Elimina**.

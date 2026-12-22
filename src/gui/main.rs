@@ -1,7 +1,6 @@
 //! UI nativa GPU di Tergo, costruita con rust-glass (stile Liquid Glass, wgpu).
 //!
-//! Binario opzionale, separato da `tergo.exe`:
-//!   cargo build --profile gui --features gui --bin tergo-gui
+//! Compilazione: cargo build --release
 //!
 //! Principi:
 //!  - analisi e pulizie girano su un thread dedicato, mai sul thread grafico;
@@ -10,11 +9,10 @@
 //!  - ogni scheda costruisce un elenco di passi (`Step`); il pulsante
 //!    "Tutto in uno" unisce i passi selezionati in tutte le schede ed esegue
 //!    tutto in un colpo solo, dopo una sola conferma esplicita;
-//!  - tutte le operazioni usano le stesse funzioni di libreria di `tergo.exe`,
-//!    con gli stessi controlli di sicurezza (soglia d'eta', file in uso,
+//!  - il motore applica i controlli di sicurezza (soglia d'eta', file in uso,
 //!    reparse point, quarantena reversibile, ricontrollo prima di agire).
 
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![windows_subsystem = "windows"]
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -24,15 +22,16 @@ use std::thread;
 use rust_glass::context::HostCommand;
 use rust_glass::prelude::*;
 use rust_glass::Waker;
-use tergo::cleaner::{
-    self, Cat, CleanOptions, ScanReport, CATS, DEFAULT_AGE_HOURS, DEV_TARGETS,
-};
+use tergo::cleaner::{self, Cat, CleanOptions, ScanReport, CATS, DEFAULT_AGE_HOURS, DEV_TARGETS};
 use tergo::diskcleanup::{self, CleanupScan};
 use tergo::orphans::{self, OrphanReport, OrphanScanOptions, QuarantineItem};
 use tergo::sessions::{self, CliKind, SessionAction, SessionScan};
 use tergo::space::{self, SpaceItem};
 use tergo::win::{self, Profile, RecycleBinInfo};
 
+#[macro_use]
+mod i18n;
+use i18n::{detail, english, label, tr};
 mod cache;
 mod history;
 mod prefs;
@@ -54,25 +53,42 @@ const PAGE_QUARANTINE: usize = 5;
 const PAGE_SPACE: usize = 6;
 const PAGE_HISTORY: usize = 7;
 
-const PAGES: [(Icon, &str); 8] = [
-    (Icon::Flash, "Tutto in uno"),
-    (Icon::Trash, "Pulizia sicura"),
-    (Icon::Window, "Windows"),
-    (Icon::Keyboard, "Sessioni AI"),
-    (Icon::Folder, "Residui AppData"),
-    (Icon::Layers, "Quarantena"),
-    (Icon::Search, "Cosa occupa spazio"),
-    (Icon::Calendar, "Storico"),
-];
+fn pages() -> [(Icon, &'static str); 8] {
+    [
+        (Icon::Flash, tr("Tutto in uno", "All in one")),
+        (Icon::Trash, tr("Pulizia sicura", "Safe cleanup")),
+        (Icon::Window, "Windows"),
+        (Icon::Keyboard, tr("Sessioni AI", "AI sessions")),
+        (Icon::Folder, tr("Residui AppData", "AppData leftovers")),
+        (Icon::Layers, tr("Quarantena", "Quarantine")),
+        (Icon::Search, tr("Cosa occupa spazio", "Disk usage")),
+        (Icon::Calendar, tr("Storico", "History")),
+    ]
+}
 
-const PAGE_KEYS: [&str; 8] =
-    ["all", "clean", "windows", "sessions", "appdata", "quarantine", "space", "history"];
+const PAGE_KEYS: [&str; 8] = [
+    "all",
+    "clean",
+    "windows",
+    "sessions",
+    "appdata",
+    "quarantine",
+    "space",
+    "history",
+];
 
 /// Dopo quanti giorni Tergo propone (mai da solo) di svuotare la quarantena.
 const QUARANTINE_DAYS: i64 = 30;
 
 const AGES: [u64; 4] = [24, 72, DEFAULT_AGE_HOURS, 720];
-const AGE_LABELS: [&str; 4] = ["24 ore", "3 giorni", "7 giorni", "30 giorni"];
+fn age_labels() -> [&'static str; 4] {
+    [
+        tr("24 ore", "24 hours"),
+        tr("3 giorni", "3 days"),
+        tr("7 giorni", "7 days"),
+        tr("30 giorni", "30 days"),
+    ]
+}
 const DEFAULT_AGE_IDX: usize = 2;
 
 // ---------------------------------------------------------------------------
@@ -87,44 +103,46 @@ struct TourStep {
     body: &'static str,
 }
 
-const TOUR: [TourStep; 6] = [
+fn tour() -> [TourStep; 6] {
+    [
     TourStep {
         page: PAGE_ALL,
         icon: None,
-        title: "Benvenuto in Tergo",
-        body: "Tergo libera spazio su Windows con prudenza: tocca solo cache e file temporanei vecchi, mai documenti, Desktop o Download. L'analisi è in sola lettura e parte da sola.",
+        title: tr("Benvenuto in Tergo", "Welcome to Tergo"),
+        body: tr("Tergo libera spazio su Windows con prudenza: tocca solo cache e file temporanei vecchi, mai documenti, Desktop o Download. L'analisi è in sola lettura e parte da sola.", "Tergo looks for old caches and temporary files on Windows. It leaves your documents, Desktop and Downloads alone. The read-only scan starts automatically."),
     },
     TourStep {
         page: PAGE_ALL,
         icon: Some((Icon::Flash, Color::BLUE)),
-        title: "Tutto in uno",
-        body: "Qui vedi lo spazio stimato e cosa verrà fatto. Accendi o spegni i gruppi, poi premi Pulisci tutto: una sola conferma e un riepilogo finale di ogni passo.",
+        title: tr("Tutto in uno", "All in one"),
+        body: tr("Qui vedi lo spazio stimato e cosa verrà fatto. Accendi o spegni i gruppi, poi premi Pulisci tutto: una sola conferma e un riepilogo finale di ogni passo.", "Review the estimate and choose which groups to include. Click Clean all, confirm once and see a summary of each step."),
     },
     TourStep {
         page: PAGE_CLEAN,
         icon: Some((Icon::Trash, Color::BLUE)),
-        title: "Pulizia sicura",
-        body: "Temporanei e cache di browser e strumenti di sviluppo. Scegli la soglia d'età: i file più recenti, in uso o in sola lettura restano sempre al loro posto.",
+        title: tr("Pulizia sicura", "Safe cleanup"),
+        body: tr("Temporanei e cache di browser e strumenti di sviluppo. Scegli la soglia d'età: i file più recenti, in uso o in sola lettura restano sempre al loro posto.", "Choose an age limit for temporary files, browser caches and developer tools. Recent, busy and read-only files are protected by default."),
     },
     TourStep {
         page: PAGE_WINDOWS,
         icon: Some((Icon::Window, Color::INDIGO)),
-        title: "Windows e sessioni AI",
-        body: "Pulizia disco, DISM e Cestino passano dagli strumenti ufficiali Microsoft. Le sessioni AI si puliscono solo se concluse da oltre 24 ore e senza modifiche in sospeso.",
+        title: tr("Windows e sessioni AI", "Windows and AI sessions"),
+        body: tr("Pulizia disco, DISM e Cestino passano dagli strumenti ufficiali Microsoft. Le sessioni AI si puliscono solo se concluse da oltre 24 ore e senza modifiche in sospeso.", "Tergo uses Microsoft tools for Disk Cleanup, DISM and the Recycle Bin. AI sessions must have ended over 24 hours ago and have no pending project changes."),
     },
     TourStep {
         page: PAGE_APPDATA,
         icon: Some((Icon::Folder, Color::ORANGE)),
-        title: "Residui e quarantena",
-        body: "Le cartelle di app disinstallate non vengono eliminate: vanno in quarantena e puoi ripristinarle dalla scheda Quarantena. Dopo 30 giorni Tergo ti propone di eliminarle, senza mai farlo da solo.",
+        title: tr("Residui e quarantena", "Leftovers and quarantine"),
+        body: tr("Le cartelle di app disinstallate non vengono eliminate: vanno in quarantena e puoi ripristinarle dalla scheda Quarantena. Dopo 30 giorni Tergo ti propone di eliminarle, senza mai farlo da solo.", "Tergo moves leftover app folders to Quarantine, where you can restore them. After 30 days it asks whether to delete them. You decide."),
     },
     TourStep {
         page: PAGE_ALL,
         icon: Some((Icon::Check, Color::GREEN)),
-        title: "Le tue scelte restano",
-        body: "Tergo ricorda ciò che attivi: alla prossima apertura ritrovi tutto com'era. In fondo a Tutto in uno puoi tornare ai valori predefiniti o rivedere questa guida.",
+        title: tr("Le tue scelte restano", "Remember your choices"),
+        body: tr("Tergo ricorda ciò che attivi: alla prossima apertura ritrovi tutto com'era. In fondo a Tutto in uno puoi tornare ai valori predefiniti o rivedere questa guida.", "Tergo remembers your selections. At the bottom of All in one you can restore the defaults or revisit this tour."),
     },
-];
+]
+}
 
 // ---------------------------------------------------------------------------
 // Formattazione
@@ -147,7 +165,11 @@ fn human(bytes: u64) -> String {
     } else {
         format!("{value:.2} {}", UNITS[unit])
     };
-    text.replace('.', ",")
+    if english() {
+        text
+    } else {
+        text.replace('.', ",")
+    }
 }
 
 fn fmt_int(n: u64) -> String {
@@ -155,7 +177,7 @@ fn fmt_int(n: u64) -> String {
     let mut out = String::with_capacity(digits.len() + digits.len() / 3);
     for (i, ch) in digits.chars().enumerate() {
         if i > 0 && (digits.len() - i).is_multiple_of(3) {
-            out.push('.');
+            out.push(if english() { ',' } else { '.' });
         }
         out.push(ch);
     }
@@ -349,7 +371,11 @@ fn scan_parts(p: &Params, emit: &(impl Fn(PartData) + Sync)) {
         });
         scope.spawn(|| emit(PartData::Sessions(sessions::scan_sessions())));
         scope.spawn(|| {
-            emit(PartData::AppData(orphans::scan_orphans_with_opts(p.age_hours, p.workers, &p.orphan_opts)));
+            emit(PartData::AppData(orphans::scan_orphans_with_opts(
+                p.age_hours,
+                p.workers,
+                &p.orphan_opts,
+            )));
         });
     });
 }
@@ -411,7 +437,7 @@ struct Sel {
     shims: bool,
     /// Elementi in quarantena selezionati (chiave: lotto + cartella).
     quarantine: HashSet<(String, String)>,
-    // Gruppi inclusi nel "Tutto in uno".
+    // Gruppi inclusi in "Tutto in uno".
     inc_clean: bool,
     inc_windows: bool,
     inc_sessions: bool,
@@ -549,23 +575,26 @@ enum Step {
 impl Step {
     fn label(&self) -> &'static str {
         match self {
-            Step::Sessions(_) => "Sessioni AI concluse",
-            Step::AppData(_) => "Residui AppData in quarantena",
-            Step::Questionable(_) => "Elementi 'in forse' in quarantena",
-            Step::Shims => "Shim orfani in quarantena",
-            Step::Clean { .. } => "Pulizia sicura dei file",
-            Step::Shaders => "Cache shader GPU",
-            Step::SystemDumps => "Dump di sistema e WER",
-            Step::SageRun => "Pulizia disco (profilo salvato)",
-            Step::AutoClean => "Residui degli aggiornamenti di Windows",
-            Step::DeliveryOpt => "Cache Delivery Optimization",
-            Step::Dism => "DISM: pulizia component store",
+            Step::Sessions(_) => tr("Sessioni AI concluse", "Completed AI sessions"),
+            Step::AppData(_) => tr("Residui AppData in quarantena", "Quarantine AppData leftovers"),
+            Step::Questionable(_) => tr("Elementi 'in forse' in quarantena", "Quarantine items for review"),
+            Step::Shims => tr("Shim orfani in quarantena", "Quarantine orphaned shims"),
+            Step::Clean { .. } => tr("Pulizia sicura dei file", "Safe file cleanup"),
+            Step::Shaders => tr("Cache shader GPU", "GPU shader cache"),
+            Step::SystemDumps => tr("Dump di sistema e WER", "System dumps and WER"),
+            Step::SageRun => tr("Pulizia disco (profilo salvato)", "Disk Cleanup (saved profile)"),
+            Step::AutoClean => tr("Residui degli aggiornamenti di Windows", "Windows Update leftovers"),
+            Step::DeliveryOpt => tr("Cache Delivery Optimization", "Delivery Optimization cache"),
+            Step::Dism => tr("DISM: pulizia component store", "DISM component store cleanup"),
             Step::Docker => "Docker system prune",
-            Step::Recycle => "Svuotamento Cestino",
-            Step::Purge(_) => "Eliminazione definitiva dalla quarantena",
-            Step::Restore(_) => "Ripristino dalla quarantena",
-            Step::CleanmgrGui => "Pulizia disco di Windows",
-            Step::SageSet => "Configurazione profilo Pulizia disco",
+            Step::Recycle => tr("Svuotamento Cestino", "Empty Recycle Bin"),
+            Step::Purge(_) => tr(
+                "Eliminazione definitiva dalla quarantena",
+                "Permanently delete from quarantine",
+            ),
+            Step::Restore(_) => tr("Ripristino dalla quarantena", "Restore from quarantine"),
+            Step::CleanmgrGui => tr("Pulizia disco di Windows", "Windows Disk Cleanup"),
+            Step::SageSet => tr("Configurazione profilo Pulizia disco", "Configure Disk Cleanup profile"),
         }
     }
 
@@ -573,11 +602,7 @@ impl Step {
     fn definitive(&self) -> bool {
         !matches!(
             self,
-            Step::AppData(_)
-                | Step::Questionable(_)
-                | Step::Shims
-                | Step::Restore(_)
-                | Step::SageSet
+            Step::AppData(_) | Step::Questionable(_) | Step::Shims | Step::Restore(_) | Step::SageSet
         )
     }
 }
@@ -601,12 +626,16 @@ fn plan_clean(s: &Scans, sel: &Sel, admin: bool) -> Vec<Planned> {
     }
     let n = cats.iter().filter(|on| **on).count();
     vec![Planned {
-        step: Step::Clean { cats, opts: sel.clean_opts.clone() },
-        line: format!(
+        step: Step::Clean {
+            cats,
+            opts: sel.clean_opts.clone(),
+        },
+        line: ui_format!(
             "Pulizia sicura: {} in {} file ({})",
+            "Safe cleanup: {} in {} files ({})",
             human(bytes),
             fmt_int(files),
-            plural(n, "categoria", "categorie")
+            plural(n, tr("categoria", "category"), tr("categorie", "categories"))
         ),
         freed: bytes,
         moved: 0,
@@ -617,40 +646,94 @@ fn plan_windows(s: &Scans, sel: &Sel, admin: bool) -> Vec<Planned> {
     let w = &s.win;
     let mut out = Vec::new();
     let mut push = |step: Step, line: String, freed: u64| {
-        out.push(Planned { step, line, freed, moved: 0 });
+        out.push(Planned {
+            step,
+            line,
+            freed,
+            moved: 0,
+        });
     };
     if sel.shaders && w.shader.files > 0 {
-        push(Step::Shaders, format!("Cache shader GPU: {}", human(w.shader.bytes)), w.shader.bytes);
+        push(
+            Step::Shaders,
+            ui_format!("Cache shader GPU: {}", "GPU shader cache: {}", human(w.shader.bytes)),
+            w.shader.bytes,
+        );
     }
     if sel.system_dumps && admin && w.system.files > 0 {
         push(
             Step::SystemDumps,
-            format!("Dump di sistema e WER: {}", human(w.system.bytes)),
+            ui_format!(
+                "Dump di sistema e WER: {}",
+                "System dumps and WER: {}",
+                human(w.system.bytes)
+            ),
             w.system.bytes,
         );
     }
     if sel.sagerun && w.sageset_handlers > 0 {
-        push(Step::SageRun, "Pulizia disco con il profilo salvato (sagerun:1)".into(), 0);
+        push(
+            Step::SageRun,
+            tr(
+                "Pulizia disco con il profilo salvato (sagerun:1)",
+                "Disk Cleanup with saved profile (sagerun:1)",
+            )
+            .into(),
+            0,
+        );
     }
     if sel.autoclean {
-        push(Step::AutoClean, "Residui degli aggiornamenti di Windows (autoclean)".into(), 0);
+        push(
+            Step::AutoClean,
+            tr(
+                "Residui degli aggiornamenti di Windows (autoclean)",
+                "Windows Update leftovers (autoclean)",
+            )
+            .into(),
+            0,
+        );
     }
     if sel.delivery && admin {
-        push(Step::DeliveryOpt, "Cache Delivery Optimization".into(), 0);
+        push(
+            Step::DeliveryOpt,
+            tr("Cache Delivery Optimization", "Delivery Optimization cache").into(),
+            0,
+        );
     }
     if sel.dism && admin {
-        push(Step::Dism, "DISM StartComponentCleanup (senza /ResetBase)".into(), 0);
+        push(
+            Step::Dism,
+            tr(
+                "DISM StartComponentCleanup (senza /ResetBase)",
+                "DISM StartComponentCleanup (without /ResetBase)",
+            )
+            .into(),
+            0,
+        );
     }
     if sel.docker && w.docker {
-        push(Step::Docker, "docker system prune --force (mai -a o --volumes)".into(), 0);
+        push(
+            Step::Docker,
+            tr(
+                "docker system prune --force (mai -a o --volumes)",
+                "docker system prune --force (never -a or --volumes)",
+            )
+            .into(),
+            0,
+        );
     }
     if sel.recycle && w.recycle.items > 0 {
         push(
             Step::Recycle,
-            format!(
+            ui_format!(
                 "Svuota il Cestino: {} in {}",
+                "Empty Recycle Bin: {} in {}",
                 human(w.recycle.bytes),
-                plural(w.recycle.items as usize, "elemento", "elementi")
+                plural(
+                    w.recycle.items as usize,
+                    tr("elemento", "item"),
+                    tr("elementi", "items")
+                )
             ),
             w.recycle.bytes,
         );
@@ -672,13 +755,19 @@ fn plan_sessions(s: &Scans, sel: &Sel) -> Vec<Planned> {
         .filter(|e| e.action == SessionAction::Quarantine)
         .count();
     let bytes = s.sessions.eligible_file_bytes();
-    let line = format!(
+    let line = ui_format!(
         "Sessioni AI concluse: {} ({} in quarantena, {} dai database)",
+        "Completed AI sessions: {} ({} to quarantine, {} from databases)",
         fmt_int(keys.len() as u64),
         fmt_int(files as u64),
         fmt_int((keys.len() - files) as u64)
     );
-    vec![Planned { step: Step::Sessions(keys), line, freed: 0, moved: bytes }]
+    vec![Planned {
+        step: Step::Sessions(keys),
+        line,
+        freed: 0,
+        moved: bytes,
+    }]
 }
 
 fn plan_appdata(s: &Scans, sel: &Sel) -> Vec<Planned> {
@@ -693,9 +782,10 @@ fn plan_appdata(s: &Scans, sel: &Sel) -> Vec<Planned> {
         let bytes: u64 = chosen.iter().map(|c| c.bytes).sum();
         out.push(Planned {
             step: Step::AppData(chosen.iter().map(|c| c.path.clone()).collect()),
-            line: format!(
+            line: ui_format!(
                 "Residui AppData in quarantena: {} ({})",
-                plural(chosen.len(), "cartella", "cartelle"),
+                "Quarantine AppData leftovers: {} ({})",
+                plural(chosen.len(), tr("cartella", "folder"), tr("cartelle", "folders")),
                 human(bytes)
             ),
             freed: 0,
@@ -712,8 +802,9 @@ fn plan_appdata(s: &Scans, sel: &Sel) -> Vec<Planned> {
         let bytes: u64 = q.iter().map(|q| q.candidate.bytes).sum();
         out.push(Planned {
             step: Step::Questionable(q.iter().map(|q| q.candidate.path.clone()).collect()),
-            line: format!(
+            line: ui_format!(
                 "Elementi 'in forse' in quarantena: {} ({})",
+                "Quarantine items for review: {} ({})",
                 fmt_int(q.len() as u64),
                 human(bytes)
             ),
@@ -724,8 +815,9 @@ fn plan_appdata(s: &Scans, sel: &Sel) -> Vec<Planned> {
     if sel.shims && !s.appdata.orphan_shims.is_empty() {
         out.push(Planned {
             step: Step::Shims,
-            line: format!(
+            line: ui_format!(
                 "Shim orfani in quarantena: {}",
+                "Quarantine orphaned shims: {}",
                 fmt_int(s.appdata.orphan_shims.len() as u64)
             ),
             freed: 0,
@@ -750,8 +842,9 @@ fn plan_purge(s: &Scans, sel: &Sel) -> Vec<Planned> {
     }
     let bytes: u64 = items.iter().map(|i| i.bytes).sum();
     vec![Planned {
-        line: format!(
+        line: ui_format!(
             "Elimina definitivamente dalla quarantena: {} ({})",
+            "Permanently delete from quarantine: {} ({})",
             fmt_int(items.len() as u64),
             human(bytes)
         ),
@@ -794,7 +887,11 @@ fn totals(plan: &[Planned]) -> (u64, u64) {
 enum Msg {
     Part(PartData),
     ScanDone,
-    Progress { index: usize, total: usize, label: &'static str },
+    Progress {
+        index: usize,
+        total: usize,
+        label: &'static str,
+    },
     Done(Box<Outcome>),
 }
 
@@ -833,10 +930,16 @@ impl Log {
     /// Esito di uno strumento esterno, che non dice quanto ha liberato.
     fn tool(&mut self, label: &'static str, code: i32, ok: bool) {
         if ok {
-            self.ok(format!("{label}: terminato (codice {code})"));
+            self.ok(ui_format!(
+                "{label}: terminato (codice {code})",
+                "{label}: finished (code {code})"
+            ));
             self.unmeasured.push(label);
         } else {
-            self.fail(label, format!("terminato con codice {code}"));
+            self.fail(
+                label,
+                ui_format!("terminato con codice {code}", "finished with code {code}"),
+            );
         }
     }
     fn fail(&mut self, label: &str, text: String) {
@@ -867,36 +970,52 @@ fn run_steps(steps: Vec<Step>, p: Params, tx: Sender<Msg>, waker: Option<Waker>)
                 if let Some(q) = &r.quarantine {
                     moved += q.moved_bytes;
                     log.did(!q.moved.is_empty(), label);
-                    log.ok(format!(
+                    log.ok(ui_format!(
                         "Sessioni in quarantena: {} ({})",
+                        "Sessions in quarantine: {} ({})",
                         q.moved.len(),
                         human(q.moved_bytes)
                     ));
                     for (what, why) in q.failed.iter().take(3) {
-                        log.fail(label, format!("{what} non spostata: {why}"));
+                        let why = detail(why);
+                        log.fail(
+                            label,
+                            ui_format!("{what} non spostata: {why}", "Could not move {what}: {why}"),
+                        );
                     }
                 }
                 if r.opencode_deleted + r.opencode_failed > 0 {
-                    log.ok(format!(
+                    log.ok(ui_format!(
                         "OpenCode: {} eliminate, {} non riuscite",
-                        r.opencode_deleted, r.opencode_failed
+                        "OpenCode: {} deleted, {} failed",
+                        r.opencode_deleted,
+                        r.opencode_failed
                     ));
                     log.failures += r.opencode_failed;
                 }
                 if r.lumen_deleted + r.lumen_failed > 0 {
-                    log.ok(format!(
+                    log.ok(ui_format!(
                         "Lumen: {} eliminate, {} non riuscite",
-                        r.lumen_deleted, r.lumen_failed
+                        "Lumen: {} deleted, {} failed",
+                        r.lumen_deleted,
+                        r.lumen_failed
                     ));
                     log.failures += r.lumen_failed;
                 }
                 if r.opencode_deleted + r.lumen_deleted > 0 {
-                    log.unmeasured.push("Sessioni AI rimosse dai database");
+                    log.unmeasured.push(tr(
+                        "Sessioni AI rimosse dai database",
+                        "AI sessions removed from databases",
+                    ));
                 }
                 if r.skipped > 0 {
-                    log.ok(format!("Sessioni non più idonee al ricontrollo: {}", r.skipped));
+                    log.ok(ui_format!(
+                        "Sessioni non più idonee al ricontrollo: {}",
+                        "Sessions no longer eligible after recheck: {}",
+                        r.skipped
+                    ));
                 }
-                log.lines.extend(r.notes.iter().cloned());
+                log.lines.extend(r.notes.iter().map(|note| detail(note)));
             }
             Step::AppData(paths) => {
                 // Ricontrollo: si spostano solo i candidati ancora idonei adesso.
@@ -909,14 +1028,15 @@ fn run_steps(steps: Vec<Step>, p: Params, tx: Sender<Msg>, waker: Option<Waker>)
                 let r = orphans::quarantine_items(&chosen);
                 moved += r.moved_bytes;
                 log.did(!r.moved.is_empty(), label);
-                log.ok(format!(
+                log.ok(ui_format!(
                     "Residui AppData in quarantena: {} di {} ({})",
+                    "AppData leftovers quarantined: {} of {} ({})",
                     r.moved.len(),
                     paths.len(),
                     human(r.moved_bytes)
                 ));
                 for (what, why) in r.failed.iter().take(3) {
-                    log.fail(label, format!("{what}: {why}"));
+                    log.fail(label, format!("{}: {}", i18n::label(what), detail(why)));
                 }
             }
             Step::Questionable(paths) => {
@@ -930,14 +1050,15 @@ fn run_steps(steps: Vec<Step>, p: Params, tx: Sender<Msg>, waker: Option<Waker>)
                 let r = orphans::quarantine_items(&chosen);
                 moved += r.moved_bytes;
                 log.did(!r.moved.is_empty(), label);
-                log.ok(format!(
+                log.ok(ui_format!(
                     "'In forse' in quarantena: {} di {} ({})",
+                    "Items for review quarantined: {} of {} ({})",
                     r.moved.len(),
                     paths.len(),
                     human(r.moved_bytes)
                 ));
                 for (what, why) in r.failed.iter().take(3) {
-                    log.fail(label, format!("{what}: {why}"));
+                    log.fail(label, format!("{}: {}", i18n::label(what), detail(why)));
                 }
             }
             Step::Shims => {
@@ -945,9 +1066,14 @@ fn run_steps(steps: Vec<Step>, p: Params, tx: Sender<Msg>, waker: Option<Waker>)
                 let r = orphans::quarantine_shims(&fresh.orphan_shims);
                 moved += r.moved_bytes;
                 log.did(!r.moved.is_empty(), label);
-                log.ok(format!("Shim orfani in quarantena: {} ({})", r.moved.len(), human(r.moved_bytes)));
+                log.ok(ui_format!(
+                    "Shim orfani in quarantena: {} ({})",
+                    "Orphaned shims quarantined: {} ({})",
+                    r.moved.len(),
+                    human(r.moved_bytes)
+                ));
                 for (what, why) in r.failed.iter().take(3) {
-                    log.fail(label, format!("{what}: {why}"));
+                    log.fail(label, format!("{}: {}", i18n::label(what), detail(why)));
                 }
             }
             Step::Clean { cats, opts } => {
@@ -955,15 +1081,16 @@ fn run_steps(steps: Vec<Step>, p: Params, tx: Sender<Msg>, waker: Option<Waker>)
                 let t = cleaner::clean_totals(&r.cats, &cats);
                 freed += t.deleted_bytes;
                 log.did(t.deleted_files + t.deleted_dirs > 0, label);
-                log.ok(format!(
+                log.ok(ui_format!(
                     "Pulizia sicura: {} eliminati in {} file; saltati {} in uso, {} in sola lettura",
+                    "Safe cleanup: {} deleted in {} files, {} busy and {} read-only skipped",
                     human(t.deleted_bytes),
                     fmt_int(t.deleted_files),
                     fmt_int(t.skipped_locked),
                     fmt_int(t.skipped_readonly)
                 ));
                 if t.errors > 0 {
-                    log.fail(label, format!("{} errori", fmt_int(t.errors)));
+                    log.fail(label, ui_format!("{} errori", "{} errors", fmt_int(t.errors)));
                 }
             }
             Step::Shaders | Step::SystemDumps => {
@@ -975,13 +1102,14 @@ fn run_steps(steps: Vec<Step>, p: Params, tx: Sender<Msg>, waker: Option<Waker>)
                 };
                 freed += r.bytes;
                 log.did(r.files > 0, label);
-                log.ok(format!(
+                log.ok(ui_format!(
                     "{label}: {} eliminati in {} file",
+                    "{label}: {} deleted in {} files",
                     human(r.bytes),
                     fmt_int(r.files)
                 ));
                 if r.errors > 0 {
-                    log.fail(label, format!("{} errori", fmt_int(r.errors)));
+                    log.fail(label, ui_format!("{} errori", "{} errors", fmt_int(r.errors)));
                 }
             }
             Step::Recycle => {
@@ -990,9 +1118,16 @@ fn run_steps(steps: Vec<Step>, p: Params, tx: Sender<Msg>, waker: Option<Waker>)
                     Ok(()) => {
                         freed += before.bytes;
                         log.did(before.items > 0, label);
-                        log.ok(format!("Cestino svuotato: {}", human(before.bytes)));
+                        log.ok(ui_format!(
+                            "Cestino svuotato: {}",
+                            "Recycle Bin emptied: {}",
+                            human(before.bytes)
+                        ));
                     }
-                    Err(hr) => log.fail(label, format!("non riuscito (HRESULT 0x{hr:08X})")),
+                    Err(hr) => log.fail(
+                        label,
+                        ui_format!("non riuscito (HRESULT 0x{hr:08X})", "failed (HRESULT 0x{hr:08X})"),
+                    ),
                 }
             }
             Step::CleanmgrGui | Step::SageSet => {
@@ -1004,8 +1139,11 @@ fn run_steps(steps: Vec<Step>, p: Params, tx: Sender<Msg>, waker: Option<Waker>)
                     diskcleanup::launch_cleanmgr_sageset(1)
                 };
                 match r {
-                    Ok(code) => log.ok(format!("{label}: finestra chiusa (codice {code})")),
-                    Err(e) => log.fail(label, e),
+                    Ok(code) => log.ok(ui_format!(
+                        "{label}: finestra chiusa (codice {code})",
+                        "{label}: window closed (code {code})"
+                    )),
+                    Err(e) => log.fail(label, detail(&e)),
                 }
             }
             Step::SageRun | Step::AutoClean | Step::DeliveryOpt | Step::Docker => {
@@ -1017,36 +1155,38 @@ fn run_steps(steps: Vec<Step>, p: Params, tx: Sender<Msg>, waker: Option<Waker>)
                 };
                 match r {
                     Ok(code) => log.tool(label, code, code == 0),
-                    Err(e) => log.fail(label, e),
+                    Err(e) => log.fail(label, detail(&e)),
                 }
             }
             Step::Dism => match diskcleanup::dism_analyze().and_then(|_| diskcleanup::dism_start_cleanup()) {
                 // 3010: riuscita, serve un riavvio.
                 Ok(code) => log.tool(label, code, matches!(code, 0 | 3010)),
-                Err(e) => log.fail(label, e),
+                Err(e) => log.fail(label, detail(&e)),
             },
             Step::Purge(items) => {
                 let r = orphans::purge_items(&items);
                 freed += r.bytes;
                 log.did(r.bytes > 0 || !r.done.is_empty(), label);
-                log.ok(format!(
+                log.ok(ui_format!(
                     "Quarantena: {} eliminati definitivamente ({})",
+                    "Quarantine: {} permanently deleted ({})",
                     r.done.len(),
                     human(r.bytes)
                 ));
                 for (what, why) in r.failed.iter().take(3) {
-                    log.fail(label, format!("{what}: {why}"));
+                    log.fail(label, format!("{}: {}", i18n::label(what), detail(why)));
                 }
             }
             Step::Restore(items) => {
                 let r = orphans::restore_items(&items);
-                log.ok(format!(
+                log.ok(ui_format!(
                     "Ripristinati: {} ({})",
+                    "Restored: {} ({})",
                     r.done.len(),
                     human(r.bytes)
                 ));
                 for (what, why) in r.failed.iter().take(3) {
-                    log.fail(label, format!("{what}: {why}"));
+                    log.fail(label, format!("{}: {}", i18n::label(what), detail(why)));
                 }
             }
         }
@@ -1071,7 +1211,11 @@ fn run_steps(steps: Vec<Step>, p: Params, tx: Sender<Msg>, waker: Option<Waker>)
 enum Busy {
     Idle,
     Scanning,
-    Running { index: usize, total: usize, label: &'static str },
+    Running {
+        index: usize,
+        total: usize,
+        label: &'static str,
+    },
 }
 
 struct Pending {
@@ -1149,6 +1293,7 @@ fn system_dark() -> bool {
 
 impl TergoGui {
     fn new(page: usize, prefs: Prefs, persist: bool) -> Self {
+        i18n::set_english(i18n::preference(prefs.get("language")));
         let profile = win::build_profile();
         let mut sel = Sel::new(profile.admin);
         sel.apply_prefs(&prefs);
@@ -1159,9 +1304,16 @@ impl TergoGui {
             .unwrap_or(DEFAULT_AGE_IDX);
         let mut orphan_opts = OrphanScanOptions::default();
         prefs.read_bool("appdata.in_forse_recenti", &mut orphan_opts.include_recent_questionable);
-        let snooze_until = prefs.get("quarantena_rimandata_al").and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
+        let snooze_until = prefs
+            .get("quarantena_rimandata_al")
+            .and_then(|v| v.parse::<i64>().ok())
+            .unwrap_or(0);
         // La 1.7.0 salvava il numero del giorno invece dei secondi.
-        let snooze_until = if snooze_until < 1_000_000 { snooze_until * history::DAY } else { snooze_until };
+        let snooze_until = if snooze_until < 1_000_000 {
+            snooze_until * history::DAY
+        } else {
+            snooze_until
+        };
         let mut tour_done = false;
         prefs.read_bool("tour_visto", &mut tour_done);
         let mut app = TergoGui {
@@ -1206,6 +1358,7 @@ impl TergoGui {
 
     fn prefs_text(&mut self) -> String {
         let mut p = self.prefs.clone();
+        p.set("language", if english() { "en" } else { "it" });
         self.sel.write_prefs(&mut p);
         p.set("eta_ore", AGES[self.age_idx].to_string());
         p.set_bool("appdata.in_forse_recenti", self.orphan_opts.include_recent_questionable);
@@ -1228,7 +1381,10 @@ impl TergoGui {
             Err(e) => {
                 // Un solo avviso: si riprova al prossimo cambiamento.
                 self.saved_prefs = text;
-                ctx.toast(Some(Icon::Warning), format!("Preferenze non salvate: {e}"));
+                ctx.toast(
+                    Some(Icon::Warning),
+                    ui_format!("Preferenze non salvate: {e}", "Could not save preferences: {e}"),
+                );
             }
         }
     }
@@ -1244,7 +1400,10 @@ impl TergoGui {
         if rescan {
             self.start_scan(ctx);
         }
-        ctx.toast(Some(Icon::Check), "Scelte predefinite ripristinate".to_string());
+        ctx.toast(
+            Some(Icon::Check),
+            tr("Scelte predefinite ripristinate", "Default choices restored").to_string(),
+        );
     }
 
     fn params(&self) -> Params {
@@ -1306,7 +1465,11 @@ impl TergoGui {
         let waker = ctx.waker();
         let p = self.params();
         self.rx = Some(rx);
-        self.busy = Busy::Running { index: 0, total: steps.len(), label: steps[0].label() };
+        self.busy = Busy::Running {
+            index: 0,
+            total: steps.len(),
+            label: steps[0].label(),
+        };
         thread::spawn(move || run_steps(steps, p, tx, waker));
     }
 
@@ -1344,7 +1507,9 @@ impl TergoGui {
                     self.sel.reconcile(&self.scans);
                     if self.base_due && self.scans.parts[P_CLEAN] == Part::Fresh {
                         self.base_due = false;
-                        let r = self.history.set_base(&win::local_timestamp_compact(), &self.scans.report, self.persist);
+                        let r =
+                            self.history
+                                .set_base(&win::local_timestamp_compact(), &self.scans.report, self.persist);
                         self.history_error = self.history_error.take().or(r.err());
                     }
                 }
@@ -1360,7 +1525,9 @@ impl TergoGui {
                     self.busy = Busy::Running { index, total, label };
                 }
                 Msg::Done(outcome) => {
-                    let r = self.history.add_run(&win::local_timestamp_compact(), &outcome, self.persist);
+                    let r = self
+                        .history
+                        .add_run(&win::local_timestamp_compact(), &outcome, self.persist);
                     self.history_error = r.err();
                     self.base_due |= outcome.cleaned;
                     self.outcome = Some(*outcome);
@@ -1391,40 +1558,50 @@ impl TergoGui {
             Act::Space => self.start_space(ctx),
             Act::Open(path) => {
                 if let Err(code) = win::open_shell_uri(&path.to_string_lossy()) {
-                    ctx.toast(Some(Icon::Warning), format!("Cartella non aperta (codice {code})"));
+                    ctx.toast(
+                        Some(Icon::Warning),
+                        ui_format!(
+                            "Cartella non aperta (codice {code})",
+                            "Could not open folder (code {code})"
+                        ),
+                    );
                 }
             }
             Act::Snooze => {
                 self.snooze_until = now() + QUARANTINE_DAYS * history::DAY + 3600;
-                ctx.toast(Some(Icon::Check), "Te lo richiedo tra 30 giorni".to_string());
+                ctx.toast(
+                    Some(Icon::Check),
+                    tr("Te lo richiedo tra 30 giorni", "I’ll ask again in 30 days").to_string(),
+                );
             }
             Act::Tour => {
                 self.tour_step = 0;
                 self.tour_open = true;
-                self.page = TOUR[0].page;
+                self.page = tour()[0].page;
                 ctx.request_relayout();
             }
             Act::Confirm(p) => {
                 self.pending = Some(p);
                 self.confirm_open = true;
             }
-            Act::Elevate => {
-                match win::relaunch_elevated_with(&format!("--tab={}", PAGE_KEYS[self.page])) {
-                    Ok(()) => ctx.host_commands.push(HostCommand::Close),
-                    Err(code) => ctx.toast(
-                        Some(Icon::Warning),
-                        format!("Elevazione annullata o non riuscita (codice {code})"),
+            Act::Elevate => match win::relaunch_elevated_with(&format!("--tab={}", PAGE_KEYS[self.page])) {
+                Ok(()) => ctx.host_commands.push(HostCommand::Close),
+                Err(code) => ctx.toast(
+                    Some(Icon::Warning),
+                    ui_format!(
+                        "Elevazione annullata o non riuscita (codice {code})",
+                        "Elevation cancelled or failed (code {code})"
                     ),
-                }
-            }
+                ),
+            },
             Act::OpenStorageSense => {
                 if let Err(e) = diskcleanup::open_storage_sense_settings() {
-                    ctx.toast(Some(Icon::Warning), e);
+                    ctx.toast(Some(Icon::Warning), detail(&e));
                 }
             }
             Act::OpenStorage => {
                 if let Err(e) = diskcleanup::open_storage_settings() {
-                    ctx.toast(Some(Icon::Warning), e);
+                    ctx.toast(Some(Icon::Warning), detail(&e));
                 }
             }
         }
@@ -1550,11 +1727,26 @@ fn note(ui: &mut Ui, text: &str) {
     ui.caption(text);
 }
 
+fn language_switch(ui: &mut Ui, full: bool) {
+    let mut language = usize::from(english());
+    let names = if full { ["Italiano", "English"] } else { ["IT", "EN"] };
+    if ui
+        .add(Segmented::new(&mut language, &names).width(if full { 184.0 } else { 82.0 }))
+        .changed()
+    {
+        i18n::set_english(language == 1);
+        ui.ctx.request_relayout();
+    }
+}
+
 fn spinner_page(ui: &mut Ui) {
     ui.space(40.0);
     ui.align = Align::Center;
     ui.add(Spinner::new().size(28.0));
-    ui.secondary("Analisi in sola lettura di file, Windows, sessioni AI e AppData…");
+    ui.secondary(tr(
+        "Analisi in sola lettura di file, Windows, sessioni AI e AppData…",
+        "Scanning files, Windows, AI sessions and AppData in read-only mode…",
+    ));
 }
 
 fn pending_for(title: &str, plan: Vec<Planned>, confirm: &str) -> Option<Pending> {
@@ -1567,18 +1759,22 @@ fn pending_for(title: &str, plan: Vec<Planned>, confirm: &str) -> Option<Pending
     let mut lines: Vec<String> = plan.iter().map(|p| format!("•  {}", p.line)).collect();
     let mut summary = Vec::new();
     if freed > 0 {
-        summary.push(format!("{} liberati subito", human(freed)));
+        summary.push(ui_format!("{} liberati subito", "{} freed immediately", human(freed)));
     }
     if moved > 0 {
-        summary.push(format!("{} in quarantena reversibile", human(moved)));
+        summary.push(ui_format!(
+            "{} in quarantena reversibile",
+            "{} in recoverable quarantine",
+            human(moved)
+        ));
     }
     if !summary.is_empty() {
-        lines.insert(0, format!("Stima: {}.", summary.join(" · ")));
+        lines.insert(0, ui_format!("Stima: {}.", "Estimate: {}.", summary.join(" · ")));
     }
     let note = match (destructive, reversible) {
-        (true, true) => "Le voci in quarantena restano recuperabili dalla scheda Quarantena; le altre sono definitive. File recenti, in uso o in sola lettura vengono sempre saltati.",
-        (true, false) => "Operazione definitiva. File recenti, in uso o in sola lettura vengono sempre saltati.",
-        _ => "Gli elementi vengono spostati in quarantena: potrai ripristinarli quando vuoi.",
+        (true, true) => tr("Le voci in quarantena restano recuperabili dalla scheda Quarantena; le altre sono definitive. File recenti, in uso o in sola lettura vengono sempre saltati.", "Recover quarantined items from the Quarantine tab. Other deletions are permanent. Recent, busy and read-only files are skipped by default."),
+        (true, false) => tr("Operazione definitiva. File recenti, in uso o in sola lettura vengono sempre saltati.", "Permanent action. Recent, busy and read-only files are skipped by default."),
+        _ => tr("Gli elementi vengono spostati in quarantena: potrai ripristinarli quando vuoi.", "Items will move to quarantine. You can restore them later."),
     };
     Some(Pending {
         title: title.to_string(),
@@ -1605,11 +1801,21 @@ struct PageCtx<'a> {
 }
 
 fn page_all(ui: &mut Ui, c: PageCtx) {
-    let PageCtx { s, sel, admin, act, scanning, expired } = c;
+    let PageCtx {
+        s,
+        sel,
+        admin,
+        act,
+        scanning,
+        expired,
+    } = c;
     page_title(
         ui,
-        "Tutto in uno",
-        "Scegli cosa includere: Tergo esegue tutto in un colpo solo, dopo una sola conferma.",
+        tr("Tutto in uno", "All in one"),
+        tr(
+            "Scegli cosa includere: Tergo esegue tutto in un colpo solo, dopo una sola conferma.",
+            "Choose what to include. Review all the steps together before you confirm.",
+        ),
     );
     let plan = plan_all(s, sel, admin);
     let (freed, moved) = totals(&plan);
@@ -1619,31 +1825,30 @@ fn page_all(ui: &mut Ui, c: PageCtx) {
         if plan.is_empty() && !s.ready(PAGE_ALL) {
             ui.horizontal(|ui| {
                 ui.add(Spinner::new().size(26.0));
-                ui.styled_text("Analisi in corso…", TextStyle::new(28.0).weight(Weight::Bold), tc);
+                ui.styled_text(tr("Analisi in corso…", "Scanning…"), TextStyle::new(28.0).weight(Weight::Bold), tc);
             });
-            ui.secondary("I gruppi si riempiono qui sotto appena sono pronti.");
+            ui.secondary(tr("I gruppi si riempiono qui sotto appena sono pronti.", "Each group appears below as its results come in."));
             return;
         }
         if plan.is_empty() {
             ui.horizontal(|ui| {
                 let r = ui.allocate(vec2(34.0, 34.0));
                 ui.painter().icon(r.center(), 30.0, Icon::Check, Color::GREEN);
-                ui.styled_text("Tutto in ordine", TextStyle::new(28.0).weight(Weight::Bold), tc);
+                ui.styled_text(tr("Tutto in ordine", "All clear"), TextStyle::new(28.0).weight(Weight::Bold), tc);
             });
-            ui.secondary("Con le scelte attuali non c'è nulla da liberare. Attiva altre voci nelle schede o rianalizza più avanti.");
+            ui.secondary(tr("Con le scelte attuali non c'è nulla da liberare. Attiva altre voci nelle schede o rianalizza più avanti.", "Nothing to clean with these settings. Select more items or scan again later."));
             return;
         }
-        ui.caption("SPAZIO STIMATO");
+        ui.caption(tr("SPAZIO STIMATO", "ESTIMATED SPACE"));
         ui.styled_text(&human(freed + moved), TextStyle::new(44.0).weight(Weight::Bold), tc);
         let detail = if moved > 0 {
-            format!(
-                "{} liberati subito · {} in quarantena reversibile · {}",
+            ui_format!("{} liberati subito · {} in quarantena reversibile · {}", "{} freed immediately · {} in recoverable quarantine · {}",
                 human(freed),
                 human(moved),
-                plural(plan.len(), "azione", "azioni")
+                plural(plan.len(), tr("azione", "action"), tr("azioni", "actions"))
             )
         } else {
-            format!("{} liberati subito · {}", human(freed), plural(plan.len(), "azione", "azioni"))
+            ui_format!("{} liberati subito · {}", "{} freed immediately · {}", human(freed), plural(plan.len(), tr("azione", "action"), tr("azioni", "actions")))
         };
         ui.secondary(&detail);
     });
@@ -1658,7 +1863,7 @@ fn page_all(ui: &mut Ui, c: PageCtx) {
             return empty.to_string();
         }
         let (f, m) = totals(p);
-        let n = plural(p.len(), "azione", "azioni");
+        let n = plural(p.len(), tr("azione", "action"), tr("azioni", "actions"));
         match (f, m) {
             (0, 0) => n,
             (f, 0) => format!("{n} · {}", human(f)),
@@ -1666,25 +1871,63 @@ fn page_all(ui: &mut Ui, c: PageCtx) {
         }
     };
     expiry_card(ui, expired, act);
-    let sessions_empty = if sel.sessions { "nessuna sessione conclusa" } else { "spenta nella scheda" };
-    let purge_empty = if s.quarantine.is_empty() { "quarantena vuota" } else { "nessun elemento scelto" };
+    let sessions_empty = if sel.sessions {
+        tr("nessuna sessione conclusa", "no completed sessions")
+    } else {
+        tr("spenta nella scheda", "disabled in tab")
+    };
+    let purge_empty = if s.quarantine.is_empty() {
+        tr("quarantena vuota", "quarantine empty")
+    } else {
+        tr("nessun elemento scelto", "nothing selected")
+    };
     let groups: [(usize, Icon, Color, &str, String); 5] = [
-        (PAGE_CLEAN, Icon::Trash, Color::BLUE, "Pulizia sicura", summary(&clean, "niente da pulire")),
-        (PAGE_WINDOWS, Icon::Window, Color::INDIGO, "Windows", summary(&windows, "niente da fare ora")),
-        (PAGE_SESSIONS, Icon::Keyboard, Color::PURPLE, "Sessioni AI", summary(&sessions, sessions_empty)),
-        (PAGE_APPDATA, Icon::Folder, Color::ORANGE, "Residui AppData", summary(&appdata, "nessun residuo")),
-        (PAGE_QUARANTINE, Icon::Layers, Color::RED, "Svuota quarantena", summary(&purge, purge_empty)),
+        (
+            PAGE_CLEAN,
+            Icon::Trash,
+            Color::BLUE,
+            tr("Pulizia sicura", "Safe cleanup"),
+            summary(&clean, tr("niente da pulire", "nothing to clean")),
+        ),
+        (
+            PAGE_WINDOWS,
+            Icon::Window,
+            Color::INDIGO,
+            "Windows",
+            summary(&windows, tr("niente da fare ora", "nothing to do")),
+        ),
+        (
+            PAGE_SESSIONS,
+            Icon::Keyboard,
+            Color::PURPLE,
+            tr("Sessioni AI", "AI sessions"),
+            summary(&sessions, sessions_empty),
+        ),
+        (
+            PAGE_APPDATA,
+            Icon::Folder,
+            Color::ORANGE,
+            tr("Residui AppData", "AppData leftovers"),
+            summary(&appdata, tr("nessun residuo", "no leftovers")),
+        ),
+        (
+            PAGE_QUARANTINE,
+            Icon::Layers,
+            Color::RED,
+            tr("Svuota quarantena", "Empty quarantine"),
+            summary(&purge, purge_empty),
+        ),
     ];
     let groups = groups.map(|(page, icon, color, title, detail)| {
         // Nessun dato: attesa. Dato vecchio: si vede, ma e' segnato come in aggiornamento.
         let detail = match s.parts[page - PAGE_CLEAN] {
-            Part::Missing => "analisi…".to_string(),
-            Part::Old => format!("{detail} · aggiorno…"),
+            Part::Missing => tr("analisi…", "scanning…").to_string(),
+            Part::Old => ui_format!("{detail} · aggiorno…", "{detail} · updating…"),
             Part::Fresh => detail,
         };
         (page, icon, color, title, detail)
     });
-    section(ui, "Cosa verrà fatto", |ui| {
+    section(ui, tr("Cosa verrà fatto", "Planned actions"), |ui| {
         for (i, (page, icon, color, title, detail)) in groups.iter().enumerate() {
             if i > 0 {
                 ui.separator();
@@ -1699,7 +1942,7 @@ fn page_all(ui: &mut Ui, c: PageCtx) {
             ui.scope_id(Id::new(("group", *page)), |ui| {
                 SettingsRow::new(title).icon(*icon, *color).show(ui, |ui| {
                     ui.secondary(detail);
-                    if ui.add(Button::new("Modifica").plain().small()).clicked() {
+                    if ui.add(Button::new(tr("Modifica", "Edit")).plain().small()).clicked() {
                         *act = Act::Goto(*page);
                     }
                     ui.add(Toggle::new(on));
@@ -1709,26 +1952,41 @@ fn page_all(ui: &mut Ui, c: PageCtx) {
     });
     note(
         ui,
-        "Di default sono incluse solo le voci sicure o reversibili. Cestino, sessioni AI, DISM, Docker e l'eliminazione definitiva dalla quarantena vanno attivati nella loro scheda.",
+        tr("Di default sono incluse solo le voci sicure o reversibili. Cestino, sessioni AI, DISM, Docker e l'eliminazione definitiva dalla quarantena vanno attivati nella loro scheda.", "Only safe or reversible options are selected by default. Enable the Recycle Bin, AI sessions, DISM, Docker and permanent deletion from quarantine in their tabs."),
     );
     if !admin {
         ui.card(|ui| {
-            ui.strong("Alcune voci richiedono l'amministratore");
-            ui.secondary("Dump di sistema, Delivery Optimization, DISM e Prefetch sono disponibili riavviando Tergo con UAC.");
-            if ui.add(Button::new("Riavvia come amministratore").icon(Icon::User)).clicked() {
+            ui.strong(tr(
+                "Alcune voci richiedono l'amministratore",
+                "Some items require administrator rights",
+            ));
+            ui.secondary(tr(
+                "Dump di sistema, Delivery Optimization, DISM e Prefetch sono disponibili riavviando Tergo con UAC.",
+                "Restart Tergo as administrator to access system dumps, Delivery Optimization, DISM and Prefetch.",
+            ));
+            if ui
+                .add(Button::new(tr("Riavvia come amministratore", "Restart as administrator")).icon(Icon::User))
+                .clicked()
+            {
                 *act = Act::Elevate;
             }
         });
     }
-    section(ui, "Preferenze", |ui| {
-        ui.secondary("Tergo ricorda le voci che attivi o spegni in ogni scheda. Gli elementi \"in forse\" e quelli da eliminare dalla quarantena vanno sempre scelti di nuovo.");
+    section(ui, tr("Preferenze", "Preferences"), |ui| {
+        ui.secondary(tr("Tergo ricorda le voci che attivi o spegni in ogni scheda. Gli elementi \"in forse\" e quelli da eliminare dalla quarantena vanno sempre scelti di nuovo.", "Tergo remembers the switches on each tab. Always reselect items for review and items to delete from quarantine."));
         ui.horizontal(|ui| {
             ui.add_enabled(!scanning, |ui| {
-                if ui.add(Button::new("Ripristina predefinite").icon(Icon::Backward)).clicked() {
+                if ui
+                    .add(Button::new(tr("Ripristina predefinite", "Restore defaults")).icon(Icon::Backward))
+                    .clicked()
+                {
                     *act = Act::ResetPrefs;
                 }
             });
-            if ui.add(Button::new("Rivedi il tour").icon(Icon::Info)).clicked() {
+            if ui
+                .add(Button::new(tr("Rivedi il tour", "Replay tour")).icon(Icon::Info))
+                .clicked()
+            {
                 *act = Act::Tour;
             }
         });
@@ -1736,24 +1994,31 @@ fn page_all(ui: &mut Ui, c: PageCtx) {
 }
 
 fn page_clean(ui: &mut Ui, c: PageCtx, age_idx: &mut usize) {
-    let PageCtx { s, sel, admin, act, scanning, .. } = c;
+    let PageCtx {
+        s,
+        sel,
+        admin,
+        act,
+        scanning,
+        ..
+    } = c;
     page_title(
         ui,
-        "Pulizia sicura",
-        "File temporanei e cache rigenerabili. File recenti, in uso o in sola lettura restano intatti.",
+        tr("Pulizia sicura", "Safe cleanup"),
+        tr("File temporanei e cache rigenerabili. File recenti, in uso o in sola lettura restano intatti.", "Temporary files and caches that can be rebuilt. Recent, busy and read-only files are protected by default."),
     );
     ui.horizontal(|ui| {
-        ui.secondary("Tocca solo file più vecchi di");
+        ui.secondary(tr("Tocca solo file più vecchi di", "Only clean files older than"));
         // Cambiare soglia rilancia l'analisi: si aspetta che finisca quella in corso.
         ui.add_enabled(!scanning, |ui| {
-            if ui.add(Segmented::new(age_idx, &AGE_LABELS).fit()).changed() {
+            if ui.add(Segmented::new(age_idx, &age_labels()).fit()).changed() {
                 *act = Act::Rescan;
             }
         });
     });
     ui.space(4.0);
     let r = &s.report;
-    section(ui, "Categorie", |ui| {
+    section(ui, tr("Categorie", "Categories"), |ui| {
         let icons = [
             (Icon::Drop, Color::BLUE),
             (Icon::Download, Color::TEAL),
@@ -1768,7 +2033,7 @@ fn page_clean(ui: &mut Ui, c: PageCtx, age_idx: &mut usize) {
             }
             let needs_admin = *cat == Cat::Prefetch && !admin;
             let detail = if needs_admin {
-                "richiede amministratore".to_string()
+                tr("richiede amministratore", "requires administrator rights").to_string()
             } else if *cat == Cat::DevCache {
                 let mut only = [false; 6];
                 only[cat.idx()] = true;
@@ -1780,7 +2045,7 @@ fn page_clean(ui: &mut Ui, c: PageCtx, age_idx: &mut usize) {
                 ui,
                 ("cat", i),
                 Some(icons[i]),
-                cat.title(),
+                label(cat.title()),
                 &detail,
                 &mut sel.cats[cat.idx()],
                 !needs_admin,
@@ -1789,7 +2054,7 @@ fn page_clean(ui: &mut Ui, c: PageCtx, age_idx: &mut usize) {
     });
 
     if sel.cats[Cat::DevCache.idx()] {
-        section(ui, "Cache sviluppatore", |ui| {
+        section(ui, tr("Cache sviluppatore", "Developer caches"), |ui| {
             let mut first = true;
             for target in DEV_TARGETS {
                 let d = &r.dev_targets[target.idx()];
@@ -1806,7 +2071,7 @@ fn page_clean(ui: &mut Ui, c: PageCtx, age_idx: &mut usize) {
                     ui,
                     ("dev", target.idx()),
                     None,
-                    target.label(),
+                    label(target.label()),
                     &detail,
                     &mut sel.clean_opts.dev_targets[target.idx()],
                     true,
@@ -1822,31 +2087,36 @@ fn page_clean(ui: &mut Ui, c: PageCtx, age_idx: &mut usize) {
                 ui,
                 "dev-readonly",
                 None,
-                "Includi file in sola lettura",
-                &format!("{} · {}", human(ro_b), plural(ro_f as usize, "file", "file")),
+                tr("Includi file in sola lettura", "Include read-only files"),
+                &format!(
+                    "{} · {}",
+                    human(ro_b),
+                    plural(ro_f as usize, "file", tr("file", "files"))
+                ),
                 &mut sel.clean_opts.unlock_readonly_devcache,
                 true,
             );
         });
-        note(ui, "Le voci extra (Cargo, NuGet globali, Playwright, Gradle…) si riscaricano quando servono. Mai toccati: Cargo src/bin, store pnpm, Maven, volumi Docker.");
+        note(ui, tr("Le voci extra (Cargo, NuGet globali, Playwright, Gradle…) si riscaricano quando servono. Mai toccati: Cargo src/bin, store pnpm, Maven, volumi Docker.", "Extra caches (Cargo, global NuGet, Playwright, Gradle…) download again when needed. Tergo leaves Cargo src/bin, the pnpm store, Maven and Docker volumes alone."));
     }
 
-    ui.collapsing("Perché alcuni file restano", |ui| {
+    ui.collapsing(tr("Perché alcuni file restano", "Why some files stay"), |ui| {
         for cat in CATS {
             let sc = &r.cats[cat.idx()];
             if sc.protected_files + sc.readonly_files == 0 {
                 continue;
             }
-            ui.label(&format!(
+            ui.label(&ui_format!(
                 "{}: {} più recenti della soglia ({}), {} in sola lettura",
-                cat.title(),
+                "{}: {} newer than the limit ({}), {} read-only",
+                label(cat.title()),
                 fmt_int(sc.protected_files),
                 human(sc.protected_bytes),
                 fmt_int(sc.readonly_files)
             ));
         }
         for root in &r.skipped_roots {
-            ui.secondary(&format!("{} — {}", root.label, root.reason));
+            ui.secondary(&format!("{} — {}", label(&root.label), i18n::detail(&root.reason)));
         }
     });
 }
@@ -1857,45 +2127,62 @@ fn page_windows(ui: &mut Ui, c: PageCtx) {
     page_title(
         ui,
         "Windows",
-        "Strumenti ufficiali Microsoft: Tergo li avvia, non tocca mai registro, servizi o WinSxS a mano.",
+        tr(
+            "Strumenti ufficiali Microsoft: Tergo li avvia, non tocca mai registro, servizi o WinSxS a mano.",
+            "Tergo runs Microsoft tools without directly changing the registry, services or WinSxS.",
+        ),
     );
-    section(ui, "Sensore memoria", |ui| {
+    section(ui, tr("Sensore memoria", "Storage Sense"), |ui| {
         let state = match w.storage_sense {
-            Some(true) => "Attivo",
-            Some(false) => "Spento",
-            None => "Non disponibile",
+            Some(true) => tr("Attivo", "On"),
+            Some(false) => tr("Spento", "Off"),
+            None => tr("Non disponibile", "Unavailable"),
         };
-        info_row(ui, Some((Icon::Sun, Color::GREEN)), "Pulizia automatica di Windows", state);
+        info_row(
+            ui,
+            Some((Icon::Sun, Color::GREEN)),
+            tr("Pulizia automatica di Windows", "Automatic Windows cleanup"),
+            state,
+        );
         note(
             ui,
             if w.storage_sense == Some(true) {
-                "Windows pulisce da solo temporanei e Cestino secondo le regole scelte in Impostazioni."
+                tr(
+                    "Windows pulisce da solo temporanei e Cestino secondo le regole scelte in Impostazioni.",
+                    "Windows cleans temporary files and the Recycle Bin according to the rules in Settings.",
+                )
             } else {
-                "Windows non offre un comando pubblico per avviarlo subito: attivalo in Impostazioni e pulirà temporanei e Cestino da solo."
+                tr("Windows non offre un comando pubblico per avviarlo subito: attivalo in Impostazioni e pulirà temporanei e Cestino da solo.", "Windows has no public command to run this now. Enable it in Settings to clean temporary files and the Recycle Bin automatically.")
             },
         );
         ui.space(2.0);
         ui.horizontal(|ui| {
-            if ui.add(Button::new("Apri Sensore memoria").icon(Icon::Gear)).clicked() {
+            if ui
+                .add(Button::new(tr("Apri Sensore memoria", "Open Storage Sense")).icon(Icon::Gear))
+                .clicked()
+            {
                 *act = Act::OpenStorageSense;
             }
-            if ui.add(Button::new("Archiviazione").icon(Icon::Grid)).clicked() {
+            if ui
+                .add(Button::new(tr("Archiviazione", "Storage")).icon(Icon::Grid))
+                .clicked()
+            {
                 *act = Act::OpenStorage;
             }
         });
     });
 
-    section(ui, "Pulizia disco di Windows", |ui| {
+    section(ui, tr("Pulizia disco di Windows", "Windows Disk Cleanup"), |ui| {
         let profile = if w.sageset_handlers > 0 {
-            format!("{} voci", w.sageset_handlers)
+            ui_format!("{} voci", "{} items", w.sageset_handlers)
         } else {
-            "non configurato".to_string()
+            tr("non configurato", "not configured").to_string()
         };
         toggle_row(
             ui,
             "sagerun",
             Some((Icon::Sliders, Color::BLUE)),
-            "Esegui il profilo salvato",
+            tr("Esegui il profilo salvato", "Run saved profile"),
             &profile,
             &mut sel.sagerun,
             w.sageset_handlers > 0,
@@ -1905,29 +2192,29 @@ fn page_windows(ui: &mut Ui, c: PageCtx) {
             ui,
             "autoclean",
             Some((Icon::Download, Color::TEAL)),
-            "Residui degli aggiornamenti",
+            tr("Residui degli aggiornamenti", "Update leftovers"),
             "cleanmgr /autoclean",
             &mut sel.autoclean,
             true,
         );
         ui.space(4.0);
         ui.horizontal(|ui| {
-            if ui.add(Button::new("Apri Pulizia disco").icon(Icon::Window)).clicked() {
+            if ui.add(Button::new(tr("Apri Pulizia disco", "Open Disk Cleanup")).icon(Icon::Window)).clicked() {
                 *act = Act::Confirm(Pending {
-                    title: "Aprire Pulizia disco di Windows?".into(),
-                    lines: vec!["Si apre la finestra ufficiale Microsoft (cleanmgr /d).".into()],
-                    note: "Il pulsante 'Pulisci file di sistema' della finestra chiede UAC da solo.".into(),
-                    confirm: "Apri".into(),
+                    title: tr("Aprire Pulizia disco di Windows?", "Open Windows Disk Cleanup?").into(),
+                    lines: vec![tr("Si apre la finestra ufficiale Microsoft (cleanmgr /d).", "This opens Microsoft Disk Cleanup (cleanmgr /d).").into()],
+                    note: tr("Il pulsante 'Pulisci file di sistema' della finestra chiede UAC da solo.", "The Clean up system files button requests administrator rights.").into(),
+                    confirm: tr("Apri", "Open").into(),
                     destructive: false,
                     steps: vec![Step::CleanmgrGui],
                 });
             }
-            if ui.add(Button::new("Configura profilo").icon(Icon::Sliders)).clicked() {
+            if ui.add(Button::new(tr("Configura profilo", "Configure profile")).icon(Icon::Sliders)).clicked() {
                 *act = Act::Confirm(Pending {
-                    title: "Configurare il profilo di Pulizia disco?".into(),
-                    lines: vec!["Scegli una volta le caselle (cleanmgr /sageset:1); poi Tergo potrà ripeterle in silenzio.".into()],
-                    note: "Le scelte vengono salvate da Windows, non da Tergo.".into(),
-                    confirm: "Configura".into(),
+                    title: tr("Configurare il profilo di Pulizia disco?", "Configure Disk Cleanup profile?").into(),
+                    lines: vec![tr("Scegli una volta le caselle (cleanmgr /sageset:1); poi Tergo potrà ripeterle in silenzio.", "Select the checkboxes once (cleanmgr /sageset:1). Tergo can then repeat those actions silently.").into()],
+                    note: tr("Le scelte vengono salvate da Windows, non da Tergo.", "Windows saves these choices.").into(),
+                    confirm: tr("Configura", "Configure").into(),
                     destructive: false,
                     steps: vec![Step::SageSet],
                 });
@@ -1935,23 +2222,23 @@ fn page_windows(ui: &mut Ui, c: PageCtx) {
         });
     });
 
-    section(ui, "Altre pulizie", |ui| {
+    section(ui, tr("Altre pulizie", "More cleanup options"), |ui| {
         toggle_row(
             ui,
             "shaders",
             Some((Icon::Palette, Color::PURPLE)),
-            "Cache shader GPU",
+            tr("Cache shader GPU", "GPU shader cache"),
             &human(w.shader.bytes),
             &mut sel.shaders,
             true,
         );
         ui.separator();
-        let need = "richiede amministratore";
+        let need = tr("richiede amministratore", "requires administrator rights");
         toggle_row(
             ui,
             "sysdumps",
             Some((Icon::Warning, Color::ORANGE)),
-            "Dump di sistema e WER",
+            tr("Dump di sistema e WER", "System dumps and WER"),
             &if admin { human(w.system.bytes) } else { need.into() },
             &mut sel.system_dumps,
             admin,
@@ -1962,7 +2249,11 @@ fn page_windows(ui: &mut Ui, c: PageCtx) {
             "delivery",
             Some((Icon::Download, Color::BLUE)),
             "Delivery Optimization",
-            if admin { "cache di Windows Update" } else { need },
+            if admin {
+                tr("cache di Windows Update", "Windows Update cache")
+            } else {
+                need
+            },
             &mut sel.delivery,
             admin,
         );
@@ -1972,7 +2263,11 @@ fn page_windows(ui: &mut Ui, c: PageCtx) {
             "dism",
             Some((Icon::Layers, Color::INDIGO)),
             "DISM component store",
-            if admin { "può richiedere minuti" } else { need },
+            if admin {
+                tr("può richiedere minuti", "may take a few minutes")
+            } else {
+                need
+            },
             &mut sel.dism,
             admin,
         );
@@ -1982,7 +2277,11 @@ fn page_windows(ui: &mut Ui, c: PageCtx) {
             "docker",
             Some((Icon::Grid, Color::TEAL)),
             "Docker prune",
-            if w.docker { "senza -a e --volumes" } else { "non attivo" },
+            if w.docker {
+                tr("senza -a e --volumes", "without -a or --volumes")
+            } else {
+                tr("non attivo", "inactive")
+            },
             &mut sel.docker,
             w.docker,
         );
@@ -1991,15 +2290,22 @@ fn page_windows(ui: &mut Ui, c: PageCtx) {
             ui,
             "recycle",
             Some((Icon::Trash, Color::RED)),
-            "Svuota il Cestino",
-            &if w.recycle.items > 0 { human(w.recycle.bytes) } else { "vuoto".into() },
+            tr("Svuota il Cestino", "Empty Recycle Bin"),
+            &if w.recycle.items > 0 {
+                human(w.recycle.bytes)
+            } else {
+                tr("vuoto", "empty").into()
+            },
             &mut sel.recycle,
             w.recycle.items > 0,
         );
     });
     if !admin {
-        note(ui, "Le voci disattivate richiedono l'amministratore: le tue scelte restano salvate e tornano attive dopo il riavvio con UAC.");
-        if ui.add(Button::new("Riavvia come amministratore").icon(Icon::User)).clicked() {
+        note(ui, tr("Le voci disattivate richiedono l'amministratore: le tue scelte restano salvate e tornano attive dopo il riavvio con UAC.", "Disabled items require administrator rights. Tergo remembers your choices and enables them again when you restart as administrator."));
+        if ui
+            .add(Button::new(tr("Riavvia come amministratore", "Restart as administrator")).icon(Icon::User))
+            .clicked()
+        {
             *act = Act::Elevate;
         }
     }
@@ -2009,11 +2315,14 @@ fn page_sessions(ui: &mut Ui, c: PageCtx) {
     let PageCtx { s, sel, .. } = c;
     page_title(
         ui,
-        "Sessioni AI",
-        "Solo sessioni concluse: non attive, ferme da oltre 24 ore e con il progetto senza modifiche in sospeso.",
+        tr("Sessioni AI", "AI sessions"),
+        tr(
+            "Solo sessioni concluse: non attive, ferme da oltre 24 ore e con il progetto senza modifiche in sospeso.",
+            "Only inactive sessions older than 24 hours with no pending project changes are eligible.",
+        ),
     );
     let scan = &s.sessions;
-    section(ui, "Concluse", |ui| {
+    section(ui, tr("Concluse", "Completed"), |ui| {
         let mut first = true;
         for cli in CliKind::all() {
             let n = scan.eligible().filter(|e| e.cli == cli).count();
@@ -2033,48 +2342,68 @@ fn page_sessions(ui: &mut Ui, c: PageCtx) {
             info_row(ui, None, cli.label(), &detail);
         }
         if first {
-            ui.secondary("Nessuna sessione conclusa da pulire.");
+            ui.secondary(tr(
+                "Nessuna sessione conclusa da pulire.",
+                "No completed sessions to clean.",
+            ));
         }
         ui.separator();
         toggle_row(
             ui,
             "sessions",
             Some((Icon::Keyboard, Color::PURPLE)),
-            "Pulisci le sessioni concluse",
+            tr("Pulisci le sessioni concluse", "Clean completed sessions"),
             "",
             &mut sel.sessions,
             scan.eligible_count() > 0,
         );
     });
-    note(ui, "Claude Code e Codex vanno in quarantena reversibile; OpenCode e Lumen vengono rimossi dal loro database con i comandi ufficiali (definitivo).");
+    note(ui, tr("Claude Code e Codex vanno in quarantena reversibile; OpenCode e Lumen vengono rimossi dal loro database con i comandi ufficiali (definitivo).", "You can restore Claude Code and Codex sessions from quarantine. OpenCode and Lumen sessions are permanently removed from their databases."));
     let skipped: Vec<_> = scan.skipped().collect();
     if !skipped.is_empty() {
-        ui.collapsing(&format!("Protette o non verificabili ({})", skipped.len()), |ui| {
-            for e in skipped.iter().take(80) {
-                ui.secondary(&format!("{} · {} — {}", e.cli.label(), e.short_id(), e.skip_reason));
-            }
-        });
+        ui.collapsing(
+            &ui_format!(
+                "Protette o non verificabili ({})",
+                "Protected or unverified ({})",
+                skipped.len()
+            ),
+            |ui| {
+                for e in skipped.iter().take(80) {
+                    ui.secondary(&format!(
+                        "{} · {} — {}",
+                        e.cli.label(),
+                        e.short_id(),
+                        i18n::detail(&e.skip_reason)
+                    ));
+                }
+            },
+        );
     }
 }
 
 fn page_appdata(ui: &mut Ui, c: PageCtx, recent_questionable: &mut bool) {
-    let PageCtx { s, sel, act, scanning, .. } = c;
+    let PageCtx {
+        s, sel, act, scanning, ..
+    } = c;
     page_title(
         ui,
-        "Residui AppData",
-        "Cartelle di app disinstallate, riconosciute incrociando registro, programmi, PATH e processi. Vanno in quarantena, mai eliminate.",
+        tr("Residui AppData", "AppData leftovers"),
+        tr("Cartelle di app disinstallate, riconosciute incrociando registro, programmi, PATH e processi. Vanno in quarantena, mai eliminate.", "Tergo checks the registry, installed programs, PATH and running processes before quarantining leftover folders."),
     );
     let a = &s.appdata;
-    section(ui, "Residui sicuri", |ui| {
+    section(ui, tr("Residui sicuri", "Confirmed leftovers"), |ui| {
         if a.candidates.is_empty() {
-            ui.secondary("Nessun residuo affidabile: inattivi da almeno 30 giorni e senza app corrispondente.");
+            ui.secondary(tr(
+                "Nessun residuo affidabile: inattivi da almeno 30 giorni e senza app corrispondente.",
+                "No confirmed leftovers. A folder must be inactive for at least 30 days with no matching app.",
+            ));
         }
         for (i, cand) in a.candidates.iter().enumerate() {
             if i > 0 {
                 ui.separator();
             }
             let mut on = !sel.appdata_off.contains(&cand.path);
-            let detail = format!("{} · {} giorni", human(cand.bytes), cand.idle_days);
+            let detail = ui_format!("{} · {} giorni", "{} · {} days", human(cand.bytes), cand.idle_days);
             if toggle_row(
                 ui,
                 ("cand", &cand.path),
@@ -2093,9 +2422,12 @@ fn page_appdata(ui: &mut Ui, c: PageCtx, recent_questionable: &mut bool) {
         }
     });
 
-    section(ui, "In forse", |ui| {
+    section(ui, tr("In forse", "Needs review"), |ui| {
         if a.questionable.is_empty() {
-            ui.secondary("Nessun elemento dubbio con la soglia attuale.");
+            ui.secondary(tr(
+                "Nessun elemento dubbio con la soglia attuale.",
+                "No uncertain items with the current age limit.",
+            ));
         }
         for (i, q) in a.questionable.iter().enumerate() {
             if i > 0 {
@@ -2103,7 +2435,7 @@ fn page_appdata(ui: &mut Ui, c: PageCtx, recent_questionable: &mut bool) {
             }
             let cand = &q.candidate;
             let mut on = sel.questionable.contains(&cand.path);
-            let detail = format!("{} · {} giorni", human(cand.bytes), cand.idle_days);
+            let detail = ui_format!("{} · {} giorni", "{} · {} days", human(cand.bytes), cand.idle_days);
             if toggle_row(
                 ui,
                 ("q", &cand.path),
@@ -2119,14 +2451,17 @@ fn page_appdata(ui: &mut Ui, c: PageCtx, recent_questionable: &mut bool) {
                     sel.questionable.remove(&cand.path);
                 }
             }
-            ui.caption(q.reason);
+            ui.caption(&i18n::detail(q.reason));
         }
         ui.separator();
         if toggle_row(
             ui,
             "recent-q",
             None,
-            "Mostra anche quelli fermi da 30 giorni",
+            tr(
+                "Mostra anche quelli fermi da 30 giorni",
+                "Include items inactive for 30 days",
+            ),
             "",
             recent_questionable,
             !scanning,
@@ -2136,80 +2471,94 @@ fn page_appdata(ui: &mut Ui, c: PageCtx, recent_questionable: &mut bool) {
     });
 
     if !a.orphan_shims.is_empty() {
-        section(ui, "Shim di comandi orfani", |ui| {
+        section(ui, tr("Shim di comandi orfani", "Orphaned command shims"), |ui| {
             let names: Vec<&str> = a.orphan_shims.iter().map(|s| s.name.as_str()).collect();
             toggle_row(
                 ui,
                 "shims",
                 Some((Icon::Link, Color::gray(0.55))),
                 &names.join(", "),
-                "target mancante",
+                tr("target mancante", "target missing"),
                 &mut sel.shims,
                 true,
             );
         });
     }
 
-    ui.collapsing(&format!("Cartelle protette ({})", a.skipped.len()), |ui| {
-        for item in &a.skipped {
-            ui.secondary(&format!("{} — {}", item.display_path(), item.reason));
-        }
-    });
+    ui.collapsing(
+        &ui_format!("Cartelle protette ({})", "Protected folders ({})", a.skipped.len()),
+        |ui| {
+            for item in &a.skipped {
+                ui.secondary(&format!("{} — {}", item.display_path(), detail(&item.reason)));
+            }
+        },
+    );
 }
 
 fn page_quarantine(ui: &mut Ui, c: PageCtx) {
-    let PageCtx { s, sel, act, expired, .. } = c;
+    let PageCtx {
+        s, sel, act, expired, ..
+    } = c;
     page_title(
         ui,
-        "Quarantena",
-        "Tutto ciò che Tergo ha spostato. Ripristina gli elementi o eliminali per liberare davvero lo spazio.",
+        tr("Quarantena", "Quarantine"),
+        tr(
+            "Tutto ciò che Tergo ha spostato. Ripristina gli elementi o eliminali per liberare davvero lo spazio.",
+            "Review everything Tergo moved. Restore items or delete them permanently to free space.",
+        ),
     );
     expiry_card(ui, expired, act);
     let total: u64 = s.quarantine.iter().map(|i| i.bytes).sum();
-    section(ui, &format!("{} · {}", plural(s.quarantine.len(), "elemento", "elementi"), human(total)), |ui| {
-        if s.quarantine.is_empty() {
-            ui.secondary("La quarantena è vuota.");
-            return;
-        }
-        ui.horizontal(|ui| {
-            if ui.add(Button::new("Seleziona tutto").small()).clicked() {
-                for i in &s.quarantine {
-                    sel.quarantine.insert((i.batch.clone(), i.rel_dir.clone()));
+    section(
+        ui,
+        &format!(
+            "{} · {}",
+            plural(s.quarantine.len(), tr("elemento", "item"), tr("elementi", "items")),
+            human(total)
+        ),
+        |ui| {
+            if s.quarantine.is_empty() {
+                ui.secondary(tr("La quarantena è vuota.", "Quarantine is empty."));
+                return;
+            }
+            ui.horizontal(|ui| {
+                if ui
+                    .add(Button::new(tr("Seleziona tutto", "Select all")).small())
+                    .clicked()
+                {
+                    for i in &s.quarantine {
+                        sel.quarantine.insert((i.batch.clone(), i.rel_dir.clone()));
+                    }
+                }
+                if ui.add(Button::new(tr("Nessuno", "None")).small()).clicked() {
+                    sel.quarantine.clear();
+                }
+            });
+            for item in &s.quarantine {
+                ui.separator();
+                let key = (item.batch.clone(), item.rel_dir.clone());
+                let mut on = sel.quarantine.contains(&key);
+                let detail = format!("{} · {}", human(item.bytes), batch_date(&item.batch));
+                if toggle_row(ui, ("k", &key), None, &item.original_label(), &detail, &mut on, true) {
+                    if on {
+                        sel.quarantine.insert(key);
+                    } else {
+                        sel.quarantine.remove(&key);
+                    }
                 }
             }
-            if ui.add(Button::new("Nessuno").small()).clicked() {
-                sel.quarantine.clear();
-            }
-        });
-        for item in &s.quarantine {
-            ui.separator();
-            let key = (item.batch.clone(), item.rel_dir.clone());
-            let mut on = sel.quarantine.contains(&key);
-            let detail = format!("{} · {}", human(item.bytes), batch_date(&item.batch));
-            if toggle_row(
-                ui,
-                ("k", &key),
-                None,
-                &item.original_label(),
-                &detail,
-                &mut on,
-                true,
-            ) {
-                if on {
-                    sel.quarantine.insert(key);
-                } else {
-                    sel.quarantine.remove(&key);
-                }
-            }
-        }
-    });
+        },
+    );
     if !s.quarantine.is_empty() {
-        section(ui, "Tutto in uno", |ui| {
+        section(ui, tr("Tutto in uno", "All in one"), |ui| {
             toggle_row(
                 ui,
                 "inc-purge",
                 Some((Icon::Trash, Color::RED)),
-                "Elimina definitivamente i selezionati",
+                tr(
+                    "Elimina definitivamente i selezionati",
+                    "Permanently delete selected items",
+                ),
                 "",
                 &mut sel.inc_purge,
                 true,
@@ -2241,13 +2590,25 @@ fn expired_items(items: &[QuarantineItem], now: i64) -> Vec<QuarantineItem> {
 
 fn purge_pending(items: &[QuarantineItem], title: &str) -> Pending {
     let bytes: u64 = items.iter().map(|i| i.bytes).sum();
-    let mut lines = vec![format!("{} ({}).", plural(items.len(), "elemento", "elementi"), human(bytes))];
-    lines.extend(items.iter().map(|i| format!("•  {} ({})", i.original_label(), human(i.bytes))));
+    let mut lines = vec![format!(
+        "{} ({}).",
+        plural(items.len(), tr("elemento", "item"), tr("elementi", "items")),
+        human(bytes)
+    )];
+    lines.extend(
+        items
+            .iter()
+            .map(|i| format!("•  {} ({})", i.original_label(), human(i.bytes))),
+    );
     Pending {
         title: title.into(),
         lines,
-        note: "Eliminazione definitiva: non saranno più recuperabili.".into(),
-        confirm: "Elimina".into(),
+        note: tr(
+            "Eliminazione definitiva: non saranno più recuperabili.",
+            "Permanent deletion. These items cannot be recovered.",
+        )
+        .into(),
+        confirm: tr("Elimina", "Delete").into(),
         destructive: true,
         steps: vec![Step::Purge(items.to_vec())],
     }
@@ -2259,45 +2620,72 @@ fn expiry_card(ui: &mut Ui, expired: &[QuarantineItem], act: &mut Act) {
         return;
     }
     let bytes: u64 = expired.iter().map(|i| i.bytes).sum();
-    section(ui, "In quarantena da oltre 30 giorni", |ui| {
-        ui.secondary(&format!(
-            "{} · {}. Se non ti sono mancati puoi eliminarli per liberare davvero lo spazio.",
-            plural(expired.len(), "elemento", "elementi"),
-            human(bytes)
-        ));
-        ui.horizontal(|ui| {
-            if ui.add(Button::new("Elimina…").icon(Icon::Trash)).clicked() {
-                *act = Act::Confirm(purge_pending(expired, "Eliminare gli elementi scaduti?"));
-            }
-            if ui.add(Button::new("Tieni altri 30 giorni").icon(Icon::Calendar)).clicked() {
-                *act = Act::Snooze;
-            }
-        });
-    });
+    section(
+        ui,
+        tr("In quarantena da oltre 30 giorni", "In quarantine for over 30 days"),
+        |ui| {
+            ui.secondary(&ui_format!(
+                "{} · {}. Se non ti sono mancati puoi eliminarli per liberare davvero lo spazio.",
+                "{} · {}. If you no longer need these items, delete them to reclaim space.",
+                plural(expired.len(), tr("elemento", "item"), tr("elementi", "items")),
+                human(bytes)
+            ));
+            ui.horizontal(|ui| {
+                if ui
+                    .add(Button::new(tr("Elimina…", "Delete…")).icon(Icon::Trash))
+                    .clicked()
+                {
+                    *act = Act::Confirm(purge_pending(
+                        expired,
+                        tr("Eliminare gli elementi scaduti?", "Delete expired items?"),
+                    ));
+                }
+                if ui
+                    .add(Button::new(tr("Tieni altri 30 giorni", "Keep for 30 more days")).icon(Icon::Calendar))
+                    .clicked()
+                {
+                    *act = Act::Snooze;
+                }
+            });
+        },
+    );
 }
 
 fn page_space(ui: &mut Ui, items: Option<&[SpaceItem]>, measuring: bool, act: &mut Act) {
     page_title(
         ui,
-        "Cosa occupa spazio",
-        "Le cartelle più pesanti, in sola lettura: da qui Tergo non elimina nulla.",
+        tr("Cosa occupa spazio", "Disk usage"),
+        tr(
+            "Le cartelle più pesanti, in sola lettura: da qui Tergo non elimina nulla.",
+            "Largest folders, read-only. Tergo never deletes anything from this tab.",
+        ),
     );
     let Some(items) = items else {
         ui.space(40.0);
         ui.align = Align::Center;
         ui.add(Spinner::new().size(28.0));
-        ui.secondary("Misuro le cartelle: può richiedere qualche minuto, intanto puoi usare le altre schede.");
+        ui.secondary(tr(
+            "Misuro le cartelle: può richiedere qualche minuto, intanto puoi usare le altre schede.",
+            "Measuring folders may take a few minutes. You can use the other tabs in the meantime.",
+        ));
         return;
     };
     ui.add_enabled(!measuring, |ui| {
-        let label = if measuring { "Misuro…" } else { "Misura di nuovo" };
+        let label = if measuring {
+            tr("Misuro…", "Measuring…")
+        } else {
+            tr("Misura di nuovo", "Measure again")
+        };
         if ui.add(Button::new(label).icon(Icon::Search)).clicked() {
             *act = Act::Space;
         }
     });
-    section(ui, "Cartelle più pesanti", |ui| {
+    section(ui, tr("Cartelle più pesanti", "Largest folders"), |ui| {
         if items.is_empty() {
-            ui.secondary("Nessuna cartella leggibile oltre 50 MB.");
+            ui.secondary(tr(
+                "Nessuna cartella leggibile oltre 50 MB.",
+                "No readable folders over 50 MB.",
+            ));
         }
         for (i, item) in items.iter().enumerate() {
             if i > 0 {
@@ -2305,80 +2693,119 @@ fn page_space(ui: &mut Ui, items: Option<&[SpaceItem]>, measuring: bool, act: &m
             }
             ui.scope_id(Id::new(("space", &item.path)), |ui| {
                 let max = (ui.available_width() - 40.0 - 170.0).max(60.0);
-                let title = fit_text(ui, &item.label, max);
-                let (icon, color) = if item.handled { (Icon::Check, Color::GREEN) } else { (Icon::Folder, Color::gray(0.55)) };
+                let title = fit_text(ui, &i18n::space_label(&item.label), max);
+                let (icon, color) = if item.handled {
+                    (Icon::Check, Color::GREEN)
+                } else {
+                    (Icon::Folder, Color::gray(0.55))
+                };
                 SettingsRow::new(&title).icon(icon, color).show(ui, |ui| {
                     ui.secondary(&human(item.bytes));
-                    if ui.add(Button::new("Apri").plain().small()).clicked() {
+                    if ui.add(Button::new(tr("Apri", "Open")).plain().small()).clicked() {
                         *act = Act::Open(item.path.clone());
                     }
                 });
-                ui.caption(&item.reason);
+                ui.caption(&detail(&item.reason));
             });
         }
     });
-    note(ui, "Verde: Tergo può liberarne almeno una parte. Restano esclusi i file solo nel cloud e le cartelle non leggibili; in Windows i file condivisi (WinSxS) possono risultare contati due volte.");
+    note(ui, tr("Verde: Tergo può liberarne almeno una parte. Restano esclusi i file solo nel cloud e le cartelle non leggibili; in Windows i file condivisi (WinSxS) possono risultare contati due volte.", "Green means Tergo can free some space. Cloud-only files and unreadable folders are excluded. Shared Windows files (WinSxS) may be counted twice."));
 }
 
 fn page_history(ui: &mut Ui, h: &History, s: &Scans) {
-    page_title(ui, "Storico", "Quanto hai liberato con questa finestra e cosa torna a crescere.");
+    page_title(
+        ui,
+        tr("Storico", "History"),
+        tr(
+            "Quanto hai liberato con questa finestra e cosa torna a crescere.",
+            "Space reclaimed in this app and which caches are growing back.",
+        ),
+    );
     let now = now();
     let (all, month) = h.freed(now);
     ui.card(|ui| {
         let tc = ui.surface.text_color();
-        ui.caption("LIBERATI IN TOTALE");
+        ui.caption(tr("LIBERATI IN TOTALE", "TOTAL SPACE FREED"));
         ui.styled_text(&human(all), TextStyle::new(44.0).weight(Weight::Bold), tc);
-        ui.secondary(&format!(
+        ui.secondary(&ui_format!(
             "{} negli ultimi 30 giorni · {}",
+            "{} in the last 30 days · {}",
             human(month),
-            plural(h.runs.len(), "pulizia", "pulizie")
+            plural(h.runs.len(), tr("pulizia", "cleanup"), tr("pulizie", "cleanups"))
         ));
     });
-    section(ui, "Cosa ricresce più in fretta", |ui| {
+    section(ui, tr("Cosa ricresce più in fretta", "Fastest growing caches"), |ui| {
         let Some(growth) = h.growth(s, now) else {
-            ui.secondary("Aspetto l'analisi aggiornata delle cache…");
+            ui.secondary(tr(
+                "Aspetto l'analisi aggiornata delle cache…",
+                "Waiting for the latest cache scan…",
+            ));
             return;
         };
         if growth.is_empty() {
-            ui.secondary("Serve almeno un giorno dall'ultima Pulizia sicura per vedere cosa è ricresciuto.");
+            ui.secondary(tr(
+                "Serve almeno un giorno dall'ultima Pulizia sicura per vedere cosa è ricresciuto.",
+                "Check back at least a day after the last safe cleanup to see which caches grew back.",
+            ));
         }
         for (i, g) in growth.iter().take(8).enumerate() {
             if i > 0 {
                 ui.separator();
             }
-            let days = plural(g.days as usize, "giorno", "giorni");
-            info_row(ui, None, g.title, &format!("+{} in {days} · {} al giorno", human(g.bytes), human(g.per_day)));
+            let days = plural(g.days as usize, tr("giorno", "day"), tr("giorni", "days"));
+            info_row(
+                ui,
+                None,
+                label(g.title),
+                &ui_format!(
+                    "+{} in {days} · {} al giorno",
+                    "+{} in {days} · {} per day",
+                    human(g.bytes),
+                    human(g.per_day)
+                ),
+            );
         }
     });
-    section(ui, "Ultime pulizie", |ui| {
+    section(ui, tr("Ultime pulizie", "Recent cleanups"), |ui| {
         if h.runs.is_empty() {
-            ui.secondary("Ancora nessuna pulizia registrata.");
+            ui.secondary(tr("Ancora nessuna pulizia registrata.", "No cleanups recorded yet."));
         }
         for (i, r) in h.runs.iter().rev().take(20).enumerate() {
             if i > 0 {
                 ui.separator();
             }
             let mut detail = if r.freed + r.moved == 0 && !r.unmeasured.is_empty() {
-                "spazio non misurato".to_string()
+                tr("spazio non misurato", "space not measured").to_string()
             } else {
-                format!("{} liberati", human(r.freed))
+                ui_format!("{} liberati", "{} freed", human(r.freed))
             };
             if r.moved > 0 {
-                detail.push_str(&format!(" · {} in quarantena", human(r.moved)));
+                detail.push_str(&ui_format!(" · {} in quarantena", " · {} quarantined", human(r.moved)));
             }
             if r.failures > 0 {
-                detail.push_str(&format!(" · {}", plural(r.failures as usize, "avviso", "avvisi")));
+                detail.push_str(&format!(
+                    " · {}",
+                    plural(r.failures as usize, tr("avviso", "warning"), tr("avvisi", "warnings"))
+                ));
             }
             info_row(ui, None, &history::pretty(&r.stamp), &detail);
             if !r.measured.is_empty() {
-                ui.caption(&format!("Nel totale: {}", r.measured));
+                ui.caption(&ui_format!(
+                    "Nel totale: {}",
+                    "Included in total: {}",
+                    i18n::history(&r.measured)
+                ));
             }
             if !r.unmeasured.is_empty() {
-                ui.caption(&format!("Riuscite, spazio non misurato: {}", r.unmeasured));
+                ui.caption(&ui_format!(
+                    "Riuscite, spazio non misurato: {}",
+                    "Successful, space not measured: {}",
+                    i18n::history(&r.unmeasured)
+                ));
             }
         }
     });
-    note(ui, "Le cache dei browser si confrontano solo se i browser erano chiusi. Le pulizie fatte da console o nella finestra di Pulizia disco non sono comprese.");
+    note(ui, tr("Le cache dei browser si confrontano solo se i browser erano chiusi. Le pulizie fatte nella finestra di Pulizia disco non sono comprese.", "Browser caches are compared only when browsers were closed. Operations in the Disk Cleanup window are excluded."));
 }
 
 // ---------------------------------------------------------------------------
@@ -2405,95 +2832,152 @@ fn action_bar(
     let w = (area.width() - 64.0).clamp(320.0, 620.0);
     let r = Rect::from_center_size(vec2(area.center().x, area.max.y - 52.0), vec2(w, 64.0));
     let (plan, title, button) = match page {
-        PAGE_ALL => (plan_all(s, sel, admin), "Eseguire la pulizia Tutto in uno?", "Pulisci tutto"),
-        PAGE_CLEAN => (plan_clean(s, sel, admin), "Eseguire la pulizia sicura?", "Pulisci"),
-        PAGE_WINDOWS => (plan_windows(s, sel, admin), "Eseguire le pulizie di Windows?", "Esegui"),
-        PAGE_SESSIONS => (plan_sessions(s, sel), "Pulire le sessioni AI concluse?", "Pulisci"),
-        PAGE_APPDATA => (plan_appdata(s, sel), "Spostare in quarantena?", "Sposta"),
+        PAGE_ALL => (
+            plan_all(s, sel, admin),
+            tr("Eseguire la pulizia Tutto in uno?", "Run all selected actions?"),
+            tr("Pulisci tutto", "Clean all"),
+        ),
+        PAGE_CLEAN => (
+            plan_clean(s, sel, admin),
+            tr("Eseguire la pulizia sicura?", "Run safe cleanup?"),
+            tr("Pulisci", "Clean"),
+        ),
+        PAGE_WINDOWS => (
+            plan_windows(s, sel, admin),
+            tr("Eseguire le pulizie di Windows?", "Run Windows cleanup?"),
+            tr("Esegui", "Run"),
+        ),
+        PAGE_SESSIONS => (
+            plan_sessions(s, sel),
+            tr("Pulire le sessioni AI concluse?", "Clean completed AI sessions?"),
+            tr("Pulisci", "Clean"),
+        ),
+        PAGE_APPDATA => (
+            plan_appdata(s, sel),
+            tr("Spostare in quarantena?", "Move to quarantine?"),
+            tr("Sposta", "Move"),
+        ),
         _ => (Vec::new(), "", ""),
     };
-    Panel::new("action-bar", r).corner(Corner::Capsule).padding(12.0).show(ctx, |ui| {
-        if scanning && !s.ready(page) {
-            ui.horizontal(|ui| {
-                ui.space(BAR_INSET);
-                ui.add(Spinner::new().size(22.0));
-                ui.vertical(ui.available_width(), |ui| {
-                    ui.strong("Analisi in corso…");
-                    match cached_at {
-                        Some(at) => ui.caption(&format!("Vedi i dati del {}: li sto aggiornando", history::pretty(at))),
-                        None => ui.caption("Le stime si aggiornano tra poco"),
-                    };
+    Panel::new("action-bar", r)
+        .corner(Corner::Capsule)
+        .padding(12.0)
+        .show(ctx, |ui| {
+            if scanning && !s.ready(page) {
+                ui.horizontal(|ui| {
+                    ui.space(BAR_INSET);
+                    ui.add(Spinner::new().size(22.0));
+                    ui.vertical(ui.available_width(), |ui| {
+                        ui.strong(tr("Analisi in corso…", "Scanning…"));
+                        match cached_at {
+                            Some(at) => ui.caption(&ui_format!(
+                                "Vedi i dati del {}: li sto aggiornando",
+                                "Showing results from {} while updating",
+                                history::pretty(at)
+                            )),
+                            None => ui.caption(tr("Le stime si aggiornano tra poco", "Estimates will update shortly")),
+                        };
+                    });
                 });
-            });
-            return;
-        }
-        if page == PAGE_QUARANTINE {
-            let items = chosen_quarantine(s, sel);
-            let bytes: u64 = items.iter().map(|i| i.bytes).sum();
+                return;
+            }
+            if page == PAGE_QUARANTINE {
+                let items = chosen_quarantine(s, sel);
+                let bytes: u64 = items.iter().map(|i| i.bytes).sum();
+                ui.horizontal(|ui| {
+                    ui.space(BAR_INSET);
+                    let text_w = (ui.available_width() - 290.0 - BAR_TRAIL).max(80.0);
+                    ui.vertical(text_w, |ui| {
+                        ui.strong(&plural(
+                            items.len(),
+                            tr("selezionato", "selected"),
+                            tr("selezionati", "selected"),
+                        ));
+                        ui.caption(&human(bytes));
+                    });
+                    ui.add_enabled(enabled && !items.is_empty(), |ui| {
+                        if ui
+                            .add(
+                                Button::new(tr("Ripristina", "Restore"))
+                                    .icon(Icon::Backward)
+                                    .width(135.0),
+                            )
+                            .clicked()
+                        {
+                            act = Act::Confirm(Pending {
+                                title: tr("Ripristinare gli elementi selezionati?", "Restore selected items?").into(),
+                                lines: vec![format!(
+                                    "{} ({}).",
+                                    plural(items.len(), tr("elemento", "item"), tr("elementi", "items")),
+                                    human(bytes)
+                                )],
+                                note: tr(
+                                    "Tornano nei percorsi originali; se un percorso esiste già viene saltato.",
+                                    "Items go back to their original locations. Existing paths are skipped.",
+                                )
+                                .into(),
+                                confirm: tr("Ripristina", "Restore").into(),
+                                destructive: false,
+                                steps: vec![Step::Restore(items.clone())],
+                            });
+                        }
+                        let mut del = Button::new(tr("Elimina", "Delete")).icon(Icon::Trash).width(135.0);
+                        if !items.is_empty() {
+                            del = del.tinted(Color::RED);
+                        }
+                        if ui.add(del).clicked() {
+                            act = Act::Confirm(purge_pending(
+                                &items,
+                                tr("Eliminare definitivamente?", "Delete permanently?"),
+                            ));
+                        }
+                    });
+                });
+                return;
+            }
+            let (freed, moved) = totals(&plan);
             ui.horizontal(|ui| {
                 ui.space(BAR_INSET);
-                let text_w = (ui.available_width() - 290.0 - BAR_TRAIL).max(80.0);
+                let text_w = (ui.available_width() - 180.0 - BAR_TRAIL).max(80.0);
                 ui.vertical(text_w, |ui| {
-                    ui.strong(&plural(items.len(), "selezionato", "selezionati"));
-                    ui.caption(&human(bytes));
-                });
-                ui.add_enabled(enabled && !items.is_empty(), |ui| {
-                    if ui.add(Button::new("Ripristina").icon(Icon::Backward).width(135.0)).clicked() {
-                        act = Act::Confirm(Pending {
-                            title: "Ripristinare gli elementi selezionati?".into(),
-                            lines: vec![format!("{} ({}).", plural(items.len(), "elemento", "elementi"), human(bytes))],
-                            note: "Tornano nei percorsi originali; se un percorso esiste già viene saltato.".into(),
-                            confirm: "Ripristina".into(),
-                            destructive: false,
-                            steps: vec![Step::Restore(items.clone())],
+                    if plan.is_empty() {
+                        ui.strong(tr("Niente da fare", "Nothing to do"));
+                        ui.caption(tr("Seleziona almeno una voce", "Select at least one item"));
+                    } else {
+                        ui.strong(&plural(plan.len(), tr("azione", "action"), tr("azioni", "actions")));
+                        let mut parts = Vec::new();
+                        if freed > 0 {
+                            parts.push(ui_format!("{} da liberare", "{} to free", human(freed)));
+                        }
+                        if moved > 0 {
+                            parts.push(ui_format!(
+                                "{} da mettere in quarantena",
+                                "{} to quarantine",
+                                human(moved)
+                            ));
+                        }
+                        ui.caption(&if parts.is_empty() {
+                            tr("stima non disponibile", "no estimate available").to_string()
+                        } else {
+                            parts.join(" · ")
                         });
                     }
-                    let mut del = Button::new("Elimina").icon(Icon::Trash).width(135.0);
-                    if !items.is_empty() {
-                        del = del.tinted(Color::RED);
+                });
+                ui.add_enabled(enabled && !plan.is_empty(), |ui| {
+                    let label = button;
+                    // Da spento resta neutro: il testo bianco su blu sbiadito non si legge.
+                    let mut b = Button::new(label).width(170.0);
+                    if !plan.is_empty() {
+                        b = b.prominent();
                     }
-                    if ui.add(del).clicked() {
-                        act = Act::Confirm(purge_pending(&items, "Eliminare definitivamente?"));
+                    if ui.add(b).clicked() {
+                        if let Some(p) = pending_for(title, plan_for_page(page, s, sel, admin), label) {
+                            act = Act::Confirm(p);
+                        }
                     }
                 });
             });
-            return;
-        }
-        let (freed, moved) = totals(&plan);
-        ui.horizontal(|ui| {
-                ui.space(BAR_INSET);
-            let text_w = (ui.available_width() - 180.0 - BAR_TRAIL).max(80.0);
-            ui.vertical(text_w, |ui| {
-                if plan.is_empty() {
-                    ui.strong("Niente da fare");
-                    ui.caption("Seleziona almeno una voce");
-                } else {
-                    ui.strong(&plural(plan.len(), "azione", "azioni"));
-                    let mut parts = Vec::new();
-                    if freed > 0 {
-                        parts.push(format!("{} da liberare", human(freed)));
-                    }
-                    if moved > 0 {
-                        parts.push(format!("{} da mettere in quarantena", human(moved)));
-                    }
-                    ui.caption(&if parts.is_empty() { "stima non disponibile".to_string() } else { parts.join(" · ") });
-                }
-            });
-            ui.add_enabled(enabled && !plan.is_empty(), |ui| {
-                let label = button;
-                // Da spento resta neutro: il testo bianco su blu sbiadito non si legge.
-                let mut b = Button::new(label).width(170.0);
-                if !plan.is_empty() {
-                    b = b.prominent();
-                }
-                if ui.add(b).clicked() {
-                    if let Some(p) = pending_for(title, plan_for_page(page, s, sel, admin), label) {
-                        act = Act::Confirm(p);
-                    }
-                }
-            });
         });
-    });
     act
 }
 
@@ -2530,12 +3014,18 @@ impl App for TergoGui {
 
         let screen = ctx.screen;
         let side = rect(14.0, 14.0, 236.0, screen.height() - 28.0);
-        let main = Rect { min: vec2(side.max.x + 8.0, 0.0), max: screen.max };
+        let main = Rect {
+            min: vec2(side.max.x + 8.0, 0.0),
+            max: screen.max,
+        };
         let admin = self.profile.admin;
         let enabled = !matches!(self.busy, Busy::Running { .. });
         let scanning = matches!(self.busy, Busy::Scanning);
         if let Some(e) = self.history_error.take() {
-            ctx.toast(Some(Icon::Warning), format!("Storico non salvato: {e}"));
+            ctx.toast(
+                Some(Icon::Warning),
+                ui_format!("Storico non salvato: {e}", "Could not save history: {e}"),
+            );
         }
         if self.page == PAGE_SPACE && self.space.is_none() {
             self.start_space(ctx);
@@ -2569,12 +3059,19 @@ impl App for TergoGui {
                     .fade(18.0, 90.0)
                     .show(ui, |ui| {
                         if s.blank(page) {
-                            page_title(ui, PAGES[page].1, "");
+                            page_title(ui, pages()[page].1, "");
                             spinner_page(ui);
                             return;
                         }
                         ui.add_enabled(enabled, |ui| {
-                            let pc = PageCtx { s, sel, admin, scanning, expired: &expired, act: act_ref };
+                            let pc = PageCtx {
+                                s,
+                                sel,
+                                admin,
+                                scanning,
+                                expired: &expired,
+                                act: act_ref,
+                            };
                             match page {
                                 PAGE_ALL => page_all(ui, pc),
                                 PAGE_CLEAN => page_clean(ui, pc, age_idx),
@@ -2594,7 +3091,11 @@ impl App for TergoGui {
         }
 
         // Barra laterale.
-        let status = if admin { "amministratore" } else { "utente standard" };
+        let status = if admin {
+            tr("amministratore", "administrator")
+        } else {
+            tr("utente standard", "standard user")
+        };
         let profile_line = format!("{} {} · {}", self.profile.os_name, self.profile.display_version, status);
         let mut side_act = Act::None;
         Panel::new("sidebar", side).padding(16.0).show(ctx, |ui| {
@@ -2604,22 +3105,41 @@ impl App for TergoGui {
                     ui.image(logo, vec2(32.0, 32.0), 0.0);
                 }
                 ui.styled_text("Tergo", TextStyle::new(22.0).weight(Weight::Bold), tc);
+                ui.add_enabled(enabled, |ui| language_switch(ui, false));
             });
-            ui.caption(&format!("Pulizia Windows prudente · v{VERSION}"));
+            ui.caption(&ui_format!(
+                "Pulizia Windows prudente · v{VERSION}",
+                "Windows cleanup · v{VERSION}"
+            ));
             ui.space(10.0);
-            nav_list(ui, &mut self.page, &PAGES);
+            nav_list(ui, &mut self.page, &pages());
             let avail = ui.available();
-            let bottom = Rect { min: vec2(avail.min.x, (avail.max.y - 116.0).max(avail.min.y)), max: avail.max };
+            let bottom = Rect {
+                min: vec2(avail.min.x, (avail.max.y - 116.0).max(avail.min.y)),
+                max: avail.max,
+            };
             ui.in_rect("side-bottom", bottom, |ui| {
                 ui.caption(&clip(&profile_line, 40));
                 ui.add_enabled(enabled && !scanning, |ui| {
-                    let label = if scanning { "Analisi…" } else { "Rianalizza" };
-                    if ui.add(Button::new(label).icon(Icon::Search).width(ui.available_width())).clicked() {
+                    let label = if scanning {
+                        tr("Analisi…", "Scanning…")
+                    } else {
+                        tr("Rianalizza", "Scan again")
+                    };
+                    if ui
+                        .add(Button::new(label).icon(Icon::Search).width(ui.available_width()))
+                        .clicked()
+                    {
                         side_act = Act::Rescan;
                     }
                     if !admin
                         && ui
-                            .add(Button::new("Riavvia come admin").icon(Icon::User).plain().width(ui.available_width()))
+                            .add(
+                                Button::new(tr("Riavvia come admin", "Restart as admin"))
+                                    .icon(Icon::User)
+                                    .plain()
+                                    .width(ui.available_width()),
+                            )
                             .clicked()
                     {
                         side_act = Act::Elevate;
@@ -2635,7 +3155,17 @@ impl App for TergoGui {
         if self.page <= PAGE_QUARANTINE && (scanning || !self.scans.blank(self.page)) {
             let cached = self.cached_at.as_deref();
             let can_act = enabled && self.scans.ready(self.page);
-            let bar = action_bar(ctx, main, self.page, &self.scans, &self.sel, admin, can_act, scanning, cached);
+            let bar = action_bar(
+                ctx,
+                main,
+                self.page,
+                &self.scans,
+                &self.sel,
+                admin,
+                can_act,
+                scanning,
+                cached,
+            );
             if !matches!(bar, Act::None) {
                 act = bar;
             }
@@ -2649,10 +3179,11 @@ impl App for TergoGui {
 
 impl TergoGui {
     fn tour(&mut self, ctx: &mut Context) {
+        let steps = tour();
         let was_open = self.tour_open;
-        let step = self.tour_step.min(TOUR.len() - 1);
-        let t = &TOUR[step];
-        let last = step + 1 == TOUR.len();
+        let step = self.tour_step.min(steps.len() - 1);
+        let t = &steps[step];
+        let last = step + 1 == steps.len();
         let (mut back, mut next) = (false, false);
         let logo = self.logo;
         modal(ctx, Id::new("tour"), &mut self.tour_open, 440.0, |ui| {
@@ -2665,7 +3196,13 @@ impl TergoGui {
                     p.icon(badge.center(), 28.0, icon, Color::WHITE);
                 }
                 (None, Some(id)) => {
-                    ui.painter().image(badge, 14.0, id, Rect::from_min_size(vec2(0.0, 0.0), vec2(1.0, 1.0)), Color::WHITE);
+                    ui.painter().image(
+                        badge,
+                        14.0,
+                        id,
+                        Rect::from_min_size(vec2(0.0, 0.0), vec2(1.0, 1.0)),
+                        Color::WHITE,
+                    );
                 }
                 (None, None) => {}
             }
@@ -2675,15 +3212,18 @@ impl TergoGui {
             ui.styled_text(t.title, TextStyle::new(22.0).weight(Weight::Bold), tc);
             let body = TextStyle::new(ui.ctx.theme.body_size).align(TextAlign::Center);
             ui.styled_text(t.body, body, sc);
+            if step == 0 {
+                language_switch(ui, true);
+            }
             ui.space(6.0);
             // Indicatore di avanzamento: il punto del passo attuale e' allungato.
             let row = ui.allocate(vec2(ui.available_width(), 8.0));
             let (dot, gap, wide) = (7.0, 7.0, 20.0);
-            let total = wide + dot * (TOUR.len() - 1) as f32 + gap * (TOUR.len() - 1) as f32;
+            let total = wide + dot * (steps.len() - 1) as f32 + gap * (steps.len() - 1) as f32;
             let mut x = row.center().x - total * 0.5;
             let accent = ui.ctx.theme.accent;
             let mut p = ui.painter();
-            for i in 0..TOUR.len() {
+            for i in 0..steps.len() {
                 let w = if i == step { wide } else { dot };
                 let r = Rect::from_min_size(vec2(x, row.center().y - dot * 0.5), vec2(w, dot));
                 p.fill(r, Corner::Capsule, if i == step { accent } else { sc.fade(0.45) });
@@ -2692,11 +3232,19 @@ impl TergoGui {
             ui.space(8.0);
             ui.horizontal(|ui| {
                 let bw = (ui.available_width() - 10.0) / 2.0;
-                let left = if step == 0 { "Salta" } else { "Indietro" };
+                let left = if step == 0 {
+                    tr("Salta", "Skip")
+                } else {
+                    tr("Indietro", "Back")
+                };
                 if ui.add(Button::new(left).width(bw)).clicked() {
                     back = true;
                 }
-                let right = if last { "Inizia" } else { "Avanti" };
+                let right = if last {
+                    tr("Inizia", "Get started")
+                } else {
+                    tr("Avanti", "Next")
+                };
                 if ui.add(Button::new(right).prominent().width(bw)).clicked() {
                     next = true;
                 }
@@ -2722,8 +3270,8 @@ impl TergoGui {
             self.tour_done = true;
             self.page = PAGE_ALL;
             ctx.request_relayout();
-        } else if self.tour_open && self.page != TOUR[self.tour_step].page {
-            self.page = TOUR[self.tour_step].page;
+        } else if self.tour_open && self.page != steps[self.tour_step].page {
+            self.page = steps[self.tour_step].page;
             ctx.request_relayout();
         }
     }
@@ -2752,7 +3300,7 @@ impl TergoGui {
                 ui.space(8.0);
                 ui.horizontal(|ui| {
                     let bw = (ui.available_width() - 10.0) / 2.0;
-                    if ui.add(Button::new("Annulla").width(bw)).clicked() {
+                    if ui.add(Button::new(tr("Annulla", "Cancel")).width(bw)).clicked() {
                         cancel = true;
                     }
                     let confirm = if p.destructive {
@@ -2785,9 +3333,12 @@ impl TergoGui {
                 ui.add(Spinner::new().size(26.0));
                 ui.subheading(label);
                 let shown = (index + 1).min(total);
-                ui.secondary(&format!("Passo {shown} di {total}"));
+                ui.secondary(&ui_format!("Passo {shown} di {total}", "Step {shown} of {total}"));
                 ui.add(ProgressBar::new(index as f32 / total.max(1) as f32).height(6.0));
-                ui.caption("Puoi lasciare Tergo aperto: al termine ti mostro il riepilogo.");
+                ui.caption(tr(
+                    "Puoi lasciare Tergo aperto: al termine ti mostro il riepilogo.",
+                    "Leave Tergo open. A summary will appear when the work is done.",
+                ));
             });
         } else {
             modal(ctx, Id::new("progress"), &mut running, 400.0, |_| {});
@@ -2800,9 +3351,13 @@ impl TergoGui {
                 let tc = ui.surface.text_color();
                 ui.horizontal(|ui| {
                     let (icon, color, title) = if o.failures == 0 {
-                        (Icon::Check, Color::GREEN, "Fatto")
+                        (Icon::Check, Color::GREEN, tr("Fatto", "Done"))
                     } else {
-                        (Icon::Warning, Color::ORANGE, "Fatto, con qualche avviso")
+                        (
+                            Icon::Warning,
+                            Color::ORANGE,
+                            tr("Fatto, con qualche avviso", "Done with warnings"),
+                        )
                     };
                     let r = ui.allocate(vec2(30.0, 30.0));
                     ui.painter().icon(r.center(), 26.0, icon, color);
@@ -2810,16 +3365,28 @@ impl TergoGui {
                 });
                 if o.freed > 0 || o.moved == 0 {
                     ui.styled_text(
-                        &format!("{} liberati", human(o.freed)),
+                        &ui_format!("{} liberati", "{} freed", human(o.freed)),
                         TextStyle::new(32.0).weight(Weight::Bold),
                         tc,
                     );
                 }
                 if o.moved > 0 {
-                    ui.secondary(&format!("{} spostati in quarantena (recuperabili)", human(o.moved)));
+                    ui.secondary(&ui_format!(
+                        "{} spostati in quarantena (recuperabili)",
+                        "{} moved to quarantine (recoverable)",
+                        human(o.moved)
+                    ));
                 }
                 if o.failures > 0 {
-                    ui.secondary(&format!("{} qui sotto", plural(o.failures, "problema segnalato", "problemi segnalati")));
+                    ui.secondary(&ui_format!(
+                        "{} qui sotto",
+                        "{} below",
+                        plural(
+                            o.failures,
+                            tr("problema segnalato", "reported issue"),
+                            tr("problemi segnalati", "reported issues")
+                        )
+                    ));
                 }
                 ui.space(4.0);
                 if o.log.len() > 7 {
@@ -2834,7 +3401,14 @@ impl TergoGui {
                     }
                 }
                 ui.space(6.0);
-                if ui.add(Button::new("Chiudi").prominent().width(ui.available_width())).clicked() {
+                if ui
+                    .add(
+                        Button::new(tr("Chiudi", "Close"))
+                            .prominent()
+                            .width(ui.available_width()),
+                    )
+                    .clicked()
+                {
                     close = true;
                 }
             });
@@ -2845,10 +3419,46 @@ impl TergoGui {
     }
 }
 
+/// Scene per il README: dati sintetici, nessuna scansione o pulizia.
+fn capture_readme(dir: &str) -> Result<(), String> {
+    use rust_glass::headless::Headless;
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    for language in ["it", "en"] {
+        for dark in [false, true] {
+            let mut prefs = Prefs::default();
+            prefs.set("language", language);
+            let mut app = TergoGui::new(PAGE_ALL, prefs, false);
+            app.tour_open = false;
+            app.want_scan = false;
+            app.dark = dark;
+            app.profile.os_name = "Windows 11".into();
+            app.profile.display_version = "24H2".into();
+            app.profile.admin = true;
+            app.sel = Sel::new(true);
+            app.scans.parts = [Part::Fresh; 5];
+            for (cat, files, mib) in [(Cat::Temp, 284, 736), (Cat::Browser, 617, 512)] {
+                let stat = &mut app.scans.report.cats[cat.idx()];
+                stat.eligible_files = files;
+                stat.eligible_bytes = mib << 20;
+            }
+            let mut head = Headless::new(1120, 940, 1.0)?;
+            app.setup(&mut head.ctx);
+            head.settle(&mut app, 2.0);
+            let suffix = if dark { "-dark" } else { "" };
+            let path = std::path::Path::new(dir).join(format!("tergo-{language}{suffix}.bmp"));
+            write_bmp(&path, 1120, 940, &head.pixels())?;
+        }
+    }
+    Ok(())
+}
+
 /// Solo per sviluppo e documentazione: con `TERGO_GUI_CAPTURE=<cartella>` esegue
 /// l'analisi in sola lettura, disegna ogni pagina senza finestra (rust-glass
 /// headless) e salva le immagini BMP. Non esegue mai pulizie.
 fn capture(dir: &str) -> Result<(), String> {
+    if std::env::var_os("TERGO_GUI_README").is_some() {
+        return capture_readme(dir);
+    }
     use rust_glass::headless::Headless;
     // Preferenze predefinite e nessun salvataggio: la cattura e' riproducibile.
     let mut app = TergoGui::new(PAGE_ALL, Prefs::default(), false);
@@ -2864,8 +3474,13 @@ fn capture(dir: &str) -> Result<(), String> {
     // `TERGO_GUI_SIZE=860x600` controlla anche finestre piu' piccole o piu' alte.
     let (w, h) = std::env::var("TERGO_GUI_SIZE")
         .ok()
-        .and_then(|v| v.split_once('x').and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?))))
-        .map_or((1120u32, 760u32), |(w, h): (u32, u32)| (w.clamp(860, 4096), h.clamp(600, 4096)));
+        .and_then(|v| {
+            v.split_once('x')
+                .and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)))
+        })
+        .map_or((1120u32, 760u32), |(w, h): (u32, u32)| {
+            (w.clamp(860, 4096), h.clamp(600, 4096))
+        });
     let mut hl = Headless::new(w, h, 1.0)?;
     app.setup(&mut hl.ctx);
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
@@ -2881,7 +3496,11 @@ fn capture(dir: &str) -> Result<(), String> {
         let s = &app.scans;
         plan_all(s, &app.sel, app.profile.admin)
     };
-    if let Some(p) = pending_for("Eseguire la pulizia Tutto in uno?", plan, "Pulisci tutto") {
+    if let Some(p) = pending_for(
+        tr("Eseguire la pulizia Tutto in uno?", "Run all selected actions?"),
+        plan,
+        tr("Pulisci tutto", "Clean all"),
+    ) {
         app.pending = Some(p);
         app.confirm_open = true;
         hl.settle(&mut app, 3.0);
@@ -2891,7 +3510,7 @@ fn capture(dir: &str) -> Result<(), String> {
     }
     // Tour iniziale, un'immagine per passo.
     app.tour_open = true;
-    for i in 0..TOUR.len() {
+    for i in 0..tour().len() {
         app.tour_step = i;
         hl.settle(&mut app, 3.0);
         write_bmp(&dir.join(format!("tour-{}.bmp", i + 1)), w, h, &hl.pixels())?;
@@ -2901,7 +3520,14 @@ fn capture(dir: &str) -> Result<(), String> {
     hl.settle(&mut app, 3.0);
     // Riepilogo dimostrativo: nessuna operazione viene eseguita.
     app.outcome = Some(Outcome {
-        log: vec!["Riga di esempio del riepilogo".into(), "Seconda riga: 1 file in uso saltato".into()],
+        log: vec![
+            tr("Riga di esempio del riepilogo", "Sample summary line").into(),
+            tr(
+                "Seconda riga: 1 file in uso saltato",
+                "Second line: 1 busy file skipped",
+            )
+            .into(),
+        ],
         freed: 0,
         moved: 734 << 20,
         failures: 1,
@@ -2913,7 +3539,11 @@ fn capture(dir: &str) -> Result<(), String> {
     app.outcome_open = false;
     hl.settle(&mut app, 3.0);
     // Stati di lavoro (animati: `settle` si ferma comunque al tempo massimo).
-    app.busy = Busy::Running { index: 1, total: 3, label: "Pulizia sicura dei file" };
+    app.busy = Busy::Running {
+        index: 1,
+        total: 3,
+        label: tr("Pulizia sicura dei file", "Safe file cleanup"),
+    };
     hl.settle(&mut app, 1.5);
     write_bmp(&dir.join("progress.bmp"), w, h, &hl.pixels())?;
     app.busy = Busy::Scanning;
@@ -3010,27 +3640,43 @@ mod tests {
     #[test]
     fn quarantine_expires_after_thirty_days() {
         let items = [
-            "batch-20261122-100000", "batch-20261122-100000-2", "batch-20261122-100001", "batch-20260231-100000",
-            "batch-senzadata", "altro",
+            "batch-20261122-100000",
+            "batch-20261122-100000-2",
+            "batch-20261122-100001",
+            "batch-20260231-100000",
+            "batch-senzadata",
+            "altro",
         ]
         .map(quarantined);
         let old = |now: &str| -> Vec<String> {
             let now = history::seconds_of(now).unwrap();
             expired_items(&items, now).into_iter().map(|i| i.batch).collect()
         };
-        assert!(old("20261222-000000").is_empty(), "stessa data, ma 30 giorni non ancora trascorsi");
+        assert!(
+            old("20261222-000000").is_empty(),
+            "stessa data, ma 30 giorni non ancora trascorsi"
+        );
         assert!(old("20261222-105959").is_empty());
-        assert_eq!(old("20261222-110000"), ["batch-20261122-100000", "batch-20261122-100000-2"]);
+        assert_eq!(
+            old("20261222-110000"),
+            ["batch-20261122-100000", "batch-20261122-100000-2"]
+        );
     }
 
     #[test]
     fn pages_become_ready_one_at_a_time() {
         let mut s = Scans::empty();
         assert!(s.blank(PAGE_ALL) && s.blank(PAGE_WINDOWS));
-        assert!(!s.blank(PAGE_SPACE) && !s.blank(PAGE_HISTORY), "indipendenti dall'analisi");
+        assert!(
+            !s.blank(PAGE_SPACE) && !s.blank(PAGE_HISTORY),
+            "indipendenti dall'analisi"
+        );
         s.apply(PartData::Windows(WinInfo::default()));
         assert!(s.ready(PAGE_WINDOWS) && !s.blank(PAGE_ALL));
-        assert!(!s.ready(PAGE_CLEAN) && !s.ready(PAGE_ALL), "Tutto in uno aspetta tutte le parti");
+        assert!(
+            !s.ready(PAGE_CLEAN) && !s.ready(PAGE_ALL),
+            "Tutto in uno aspetta tutte le parti"
+        );
         s.apply(PartData::Clean(Box::new(empty_report())));
         s.apply(PartData::Sessions(SessionScan::default()));
         s.apply(PartData::AppData(OrphanReport::default()));
@@ -3057,8 +3703,34 @@ mod tests {
         assert_eq!(batch_date("altro"), "altro");
     }
 
+    /// Verifica le otto pagine alla larghezza minima con dati sintetici.
+    #[test]
+    #[ignore = "richiede una GPU"]
+    fn all_pages_render_in_both_languages() {
+        use rust_glass::headless::Headless;
+        for language in ["en", "it"] {
+            let mut prefs = Prefs::default();
+            prefs.set("language", language);
+            let mut app = TergoGui::new(PAGE_ALL, prefs, false);
+            app.tour_open = false;
+            app.want_scan = false;
+            app.scans.parts = [Part::Fresh; 5];
+            app.history = History::default();
+            app.space = Some(Vec::new());
+            let mut head = Headless::new(860, 600, 1.0).unwrap();
+            app.setup(&mut head.ctx);
+            assert_eq!(english(), language == "en");
+            for page in 0..PAGE_KEYS.len() {
+                app.page = page;
+                head.settle(&mut app, 0.3);
+                assert!(app.idle() && !app.want_scan);
+                assert!(app.pending.is_none());
+            }
+        }
+    }
+
     /// Clic veri sulla GUI headless: salta il tour, spegne un gruppo, riapre l'app.
-    /// Richiede una GPU: `cargo test --features gui --bin tergo-gui -- --ignored`.
+    /// Richiede una GPU: `cargo test --bin tergo-gui -- --ignored`.
     #[test]
     #[ignore = "richiede una GPU"]
     fn clicks_are_remembered_after_reopening() {
@@ -3088,12 +3760,26 @@ mod tests {
 
         let (mut app, mut hl) = open();
         assert!(app.tour_open, "primo avvio: tour visibile");
-        for (step, t) in TOUR.iter().enumerate().skip(1) {
-            click(&mut app, &mut hl, 665.0, 480.0); // Avanti
+        for (step, t) in tour().iter().enumerate().skip(1) {
+            click(&mut app, &mut hl, 665.0, if step == 1 { 500.0 } else { 480.0 }); // Avanti
             assert_eq!((app.tour_step, app.page), (step, t.page));
         }
         click(&mut app, &mut hl, 665.0, 480.0); // Inizia
         assert!(!app.tour_open && app.tour_done);
+        click(&mut app, &mut hl, 199.0, 48.0);
+        assert!(english());
+        assert_eq!(pages()[0].1, "All in one");
+        assert_eq!(detail("token protetto 'A'"), "protected token 'A'");
+        assert_eq!(
+            detail("Cache gestita da Pulizia sicura: File temporanei utente."),
+            "Cache managed by Safe cleanup: User temporary files."
+        );
+        assert_eq!(i18n::history("Pulizia sicura dei file"), "Safe file cleanup");
+        assert_eq!(Prefs::load().get("language"), Some("en"));
+        click(&mut app, &mut hl, 159.0, 48.0);
+        assert!(!english());
+        assert_eq!(pages()[0].1, "Tutto in uno");
+        assert_eq!(i18n::history("Safe file cleanup"), "Pulizia sicura dei file");
         app.page = PAGE_CLEAN;
         hl.settle(&mut app, 3.0);
         assert!(app.sel.cats[0]);
@@ -3103,6 +3789,7 @@ mod tests {
 
         let (app, hl) = open();
         assert!(!app.tour_open, "il tour non si ripresenta");
+        assert!(!english());
         assert!(!app.sel.cats[0], "la scelta e' ricordata");
         assert!(app.sel.cats[1], "le altre restano invariate");
         drop((app, hl));
@@ -3131,16 +3818,30 @@ mod tests {
         {
             use std::os::windows::fs::FileTimesExt;
             let times = std::fs::FileTimes::new().set_created(old).set_modified(old);
-            std::fs::OpenOptions::new().write(true).open(&dump).unwrap().set_times(times).unwrap();
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&dump)
+                .unwrap()
+                .set_times(times)
+                .unwrap();
         }
         let mut cats = [false; 6];
         cats[Cat::Dumps.idx()] = true;
-        app.start_steps(&hl.ctx, vec![Step::Clean { cats, opts: CleanOptions::default() }]);
+        app.start_steps(
+            &hl.ctx,
+            vec![Step::Clean {
+                cats,
+                opts: CleanOptions::default(),
+            }],
+        );
         wait(&mut app, &mut hl);
         assert!(!dump.exists());
         assert!(app.outcome_open && app.history.freed(now()).0 == 4096);
         assert_eq!(History::load().freed(now()), (4096, 4096), "storico su disco");
-        assert_eq!(app.history.runs[0].measured, "Pulizia sicura dei file");
+        assert_eq!(
+            app.history.runs[0].measured,
+            tr("Pulizia sicura dei file", "Safe file cleanup")
+        );
 
         // Solo shim orfani: pochi byte, ma la pulizia resta nello storico.
         let npm = dir.join("Roaming").join("npm");
@@ -3152,13 +3853,19 @@ mod tests {
         assert!(!npm.join("tergoprova.cmd").exists(), "shim spostato");
         let run = &app.history.runs[1];
         assert_eq!((run.freed, run.moved), (0, shim.len() as u64));
-        assert_eq!(run.measured, "Shim orfani in quarantena");
+        assert_eq!(
+            run.measured,
+            tr("Shim orfani in quarantena", "Quarantine orphaned shims")
+        );
         app.handle(&mut hl.ctx, Act::Snooze);
         hl.step(&mut app, 0.05, &[]);
         drop((app, hl));
 
         let app = TergoGui::new(PAGE_ALL, Prefs::load(), true);
-        assert!(app.cached_at.is_some() && !app.scans.blank(PAGE_CLEAN), "riapertura: dati subito visibili");
+        assert!(
+            app.cached_at.is_some() && !app.scans.blank(PAGE_CLEAN),
+            "riapertura: dati subito visibili"
+        );
         assert!(!app.scans.ready(PAGE_CLEAN), "ma non utilizzabili per agire");
         assert!((app.snooze_until - now() - 30 * history::DAY - 3600).abs() < 120);
         let _ = std::fs::remove_dir_all(&dir);
